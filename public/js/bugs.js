@@ -342,27 +342,148 @@ function resetBugFilters() {
 // 从当前项目配置的 jiraProject(如 DEMO-A) 拉取 JIRA Bug 并 upsert 进本地 bugs 数组(主页面Bug表)。
 // 配合默认严重性=所有严重性, 让 Medium 等其他严重性也默认可见。
 async function syncJiraBugsToProject() {
-    var proj = (App.projectsList || []).find(function(p) { return p.id === App.currentProject; });
-    if (!proj || !proj.jiraProject) {
-        showSyncStatus('当前项目未配置 JIRA 项目(jiraProject)，无法从JIRA同步 Bug', 'warning');
+    // 手动按钮：与 30 分钟自动更新走同一条链路（拉未关闭 + 同步既有单状态）
+    return autoRefreshJiraBugs({ reason: 'manual' });
+}
+
+// ==================== BU Bug tracking 自动更新（2026-12-04） ====================
+// 需求：页面常开不刷新，JIRA 新报的 Bug 看不到、已关闭的还挂在表里。
+// 每 30 分钟自动跑一次：① import-jira 拉「未关闭」单（JQL 排除 Done/Closed/Rejected）并 upsert 进本地
+// ② sync-jira-status 刷新本地已有单的最新状态 → 期间被关掉的变成 closed，默认筛选（不勾「显示已关闭」）下不再显示。
+// 前端只读 JIRA + 写本地数据，不碰 JIRA。
+var JIRA_BUG_AUTO_REFRESH_MS = 30 * 60 * 1000;   // 默认 30 分钟
+var JIRA_BUG_AUTO_SYNC_KEY = 'bug_auto_sync_minutes';
+var _jiraBugAutoTimer = null;
+var _bugSyncState = { lastTime: '', lastResult: '', lastError: '', project: '' };
+
+// 用户可设的自动更新间隔（分钟），0 = 关闭自动、只能手动。存 localStorage，按浏览器记住。
+function getJiraBugAutoSyncMinutes() {
+    var raw = null;
+    try { raw = localStorage.getItem(JIRA_BUG_AUTO_SYNC_KEY); } catch (e) {}
+    if (raw === null || raw === '') return 30;
+    var n = parseInt(raw, 10);
+    if (isNaN(n) || n < 0) return 30;
+    return n;
+}
+
+function renderBugSyncInfo() {
+    var el = document.getElementById('bug-auto-sync-info');
+    if (!el) return;
+    var m = getJiraBugAutoSyncMinutes();
+    var text = m > 0 ? ('自动更新：每 ' + m + ' 分钟') : '自动更新：已关闭（仅手动同步）';
+    if (_bugSyncState.lastTime) {
+        text += '｜上次';
+        if (_bugSyncState.lastResult === 'fail') text += '失败 ' + _bugSyncState.lastTime + '：' + (_bugSyncState.lastError || '未知错误');
+        else text += ' ' + _bugSyncState.lastTime + (_bugSyncState.project ? ' · JIRA ' + _bugSyncState.project : '');
+    } else {
+        text += '｜尚未同步';
+    }
+    text += ' · 只显示未关闭';
+    el.textContent = text;
+}
+
+function _bugSyncInfo(text) {
+    var el = document.getElementById('bug-auto-sync-info');
+    if (el && text) el.textContent = text;
+}
+
+// 设置/切换自动更新间隔：0 = 关闭；其它 = N 分钟。清旧定时器再按新值重建（幂等）
+function setJiraBugAutoRefreshInterval(minutes) {
+    var m = parseInt(minutes, 10);
+    if (isNaN(m) || m < 0) m = 30;
+    try { localStorage.setItem(JIRA_BUG_AUTO_SYNC_KEY, String(m)); } catch (e) {}
+    if (_jiraBugAutoTimer) { clearInterval(_jiraBugAutoTimer); _jiraBugAutoTimer = null; }
+    if (m > 0) {
+        _jiraBugAutoTimer = setInterval(function() {
+            // 未登录不跑：避免会话过期时自动请求 401 把用户踢回登录门
+            if (typeof App === 'undefined' || !App || !App.currentUser) return;
+            if (App._jiraBugAutoBusy) return;
+            autoRefreshJiraBugs({ reason: 'auto' });
+        }, m * 60 * 1000);
+    }
+    var sel = document.getElementById('bug-auto-sync-interval');
+    if (sel && String(sel.value) !== String(m)) sel.value = String(m);
+    renderBugSyncInfo();
+}
+
+function startJiraBugAutoRefresh() {
+    setJiraBugAutoRefreshInterval(getJiraBugAutoSyncMinutes());
+}
+
+async function autoRefreshJiraBugs(opts) {
+    opts = opts || {};
+    var isAuto = opts.reason === 'auto';
+    // 未登录（登录门后面）不跑：JIRA 同步接口要会话，未登录只会拿 401
+    var loggedIn = (typeof isLoggedIn === 'function') ? isLoggedIn() : !!App.currentUser;
+    if (!loggedIn) {
+        if (!isAuto) showSyncStatus('请先登录后再从 JIRA 同步 Bug', 'warning');
         return false;
     }
-    showSyncStatus('正在从 JIRA(' + proj.jiraProject + ')拉取最新 Bug...', 'info');
+    // projectsList 可能还没加载（登录门刚过就触发）→ 先补一次，否则找不到 jiraProject
+    if (!(App.projectsList || []).length && typeof loadProjects === 'function') {
+        try { await loadProjects(); } catch (e) {}
+    }
+    var proj = (App.projectsList || []).find(function(p) { return p.id === App.currentProject; });
+    if (!proj || !proj.jiraProject) {
+        if (!isAuto) showSyncStatus('当前项目未配置 JIRA 项目(jiraProject)，无法从JIRA同步 Bug', 'warning');
+        _bugSyncInfo('自动同步：本项目未配置 JIRA 项目，仅显示本地 Bug');
+        return false;
+    }
+    if (App._jiraBugAutoBusy) return false;
+    App._jiraBugAutoBusy = true;
     try {
+        if (!isAuto) showSyncStatus('正在从 JIRA(' + proj.jiraProject + ')拉取最新 Bug...', 'info');
+
+        // ① 拉未关闭的 Bug（新报的补进来；已存在的覆盖 JIRA 字段，保留本地 debugProgress）
         var r = await apiCall('/api/data/import-jira', {
             method: 'POST',
             body: JSON.stringify({ project: proj.jiraProject, persistProjectId: App.currentProject })
         });
-        if (r && r.success) {
-            await loadDataFromAPI();
-            showSyncStatus(r.message || ('已同步 ' + (r.bugs ? r.bugs.length : 0) + ' 条Bug'), 'success');
-            return true;
+        if (!r || !r.success) throw new Error((r && r.error) || 'JIRA 导入失败');
+
+        // ② 刷新本地已有单的状态（关单信息只在 JIRA，不刷新就会一直显示成未关闭）
+        var keys = (App.data.bugs || []).filter(function(b) { return b.jiraKey; }).map(function(b) { return b.jiraKey; });
+        if (keys.length) {
+            var s = await apiCall('/api/data/sync-jira-status', { method: 'POST', body: JSON.stringify({ jiraKeys: keys }) });
+            if (s && s.success && s.bugs) {
+                var changed = 0;
+                (App.data.bugs || []).forEach(function(bug) {
+                    if (!bug.jiraKey) return;
+                    var info = s.bugs[bug.jiraKey];
+                    if (!info) return;
+                    if (bug.status !== info.status || bug.jiraStatus !== info.jiraStatus) changed++;
+                    bug.status = info.status;
+                    bug.jiraStatus = info.jiraStatus;
+                    if (info.owner) bug.owner = info.owner;
+                });
+                if (changed) await persistData();
+            }
         }
-        showSyncStatus((r && r.error) || '从JIRA同步Bug失败', 'warning');
-        return false;
+
+        // ③ 与服务端对齐（①的落库发生在后端，前端要重拉一次才看到新单）
+        await loadDataFromAPI();
+
+        var t = new Date();
+        _bugSyncState.lastTime = ('0' + t.getHours()).slice(-2) + ':' + ('0' + t.getMinutes()).slice(-2);
+        _bugSyncState.lastResult = 'ok';
+        _bugSyncState.lastError = '';
+        _bugSyncState.project = proj.jiraProject;
+        renderBugSyncInfo();
+        if (!isAuto) {
+            showSyncStatus('✓ 已同步 JIRA ' + proj.jiraProject + '：未关闭 ' + (r.bugs ? r.bugs.length : 0) + ' 条（新增 ' + (r.imported || 0) + ' / 更新 ' + (r.updated || 0) + '）', 'success');
+        }
+        return true;
     } catch (e) {
-        showSyncStatus('从JIRA同步Bug失败: ' + (e && e.message || e), 'warning');
+        var msg = (e && e.message) || String(e);
+        _bugSyncState.lastTime = new Date().toTimeString().slice(0, 5);
+        _bugSyncState.lastResult = 'fail';
+        _bugSyncState.lastError = msg;
+        renderBugSyncInfo();
+        if (!isAuto) showSyncStatus('从JIRA同步Bug失败: ' + msg, 'warning');
+        else console.warn('[BugAutoSync] ' + msg);
         return false;
+    } finally {
+        App._jiraBugAutoBusy = false;
     }
 }
 

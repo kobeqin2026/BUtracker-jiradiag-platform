@@ -173,6 +173,13 @@ function mtTcFail(d) {
     if (!tc || !tc.matched) return null;
     return (tc.fail || 0) > 0 ? tc : null;
 }
+// 域是否「已全部完成」: 准出标准全部 pass/waiver (与后端 reconcileDomainCompletion 同口径)。
+// 这类域当天没新进度就不出页, 但次日总览要说明「它已完成 → 不再出页」(用户 2026-12-04)。
+function mtDomainFinished(d) {
+    var cs = mtCriteriaFor(d);
+    if (!cs.length) return false;
+    return cs.every(function (c) { return c.status === 'pass' || c.status === 'waiver'; });
+}
 
 // ---------- 数据准备 ----------
 function mtBlockedInfo(d, recs) {
@@ -216,16 +223,23 @@ function mtBuildSlides() {
     todayRecs.forEach(function (p) { (todayBy[mtNorm(p.domain)] = todayBy[mtNorm(p.domain)] || []).push(p); });
     all.forEach(function (p) { (allBy[mtNorm(p.domain)] = allBy[mtNorm(p.domain)] || []).push(p); });
     var slides = [{ type: 'wall' }];
-    var withT = [], withoutT = [];
+    var withT = [], withoutT = [];   // 会议范围（进行中/受阻）统计用
+    var updated = [];                // 今天有进度记录的域 —— 全部出页（不看状态）
+    var finished = [];               // 已全部完成(准出全 pass)且今日无更新 —— 不出页，总览里说明
+    // 2026-12-04 三次调整：出页口径 = 「今天有更新」，不再看状态。
+    //   已完成域当天有更新（PCIe/UCIe/UMD 之类）也要出页；今日未更新的域（不论状态）都不出页。
     doms.forEach(function (d) {
-        // 会议模式只显示"进行中"或"受阻(blocked)"的 domain: 排除已完成(前一天已完成的)与未开始 (用户 2026-10-04)
-        // blocked 域须保留 —— 阻滞问题正是会议要讨论的(UCIE 等); 已完成/未开始不出现。
         var st = String(d.status || '').toLowerCase();
-        if (st !== 'in-progress' && st !== 'blocked') return;
+        var inScope = (st === 'in-progress' || st === 'blocked');
         var k = mtNorm(d.name);
-        var today = todayBy[k] || [];
-        today.sort(function (a, b) { return (a.time || '') < (b.time || '') ? -1 : 1; });
+        var today = (todayBy[k] || []).slice().sort(function (a, b) { return (a.time || '') < (b.time || '') ? -1 : 1; });
         allBy[k] = allBy[k] || [];
+        if (!today.length) {
+            if (inScope) withoutT.push({ type: 'domain', domain: d, today: [], latest: mtLatest(allBy[k]) });
+            // 已完成(准出全 pass)且今日无更新 → 不出页，但要进总览的「已全部完成」栏说明原因
+            else if (mtDomainFinished(d)) finished.push({ type: 'domain', domain: d, today: [], latest: mtLatest(allBy[k]) });
+            return;
+        }
         var s = {
             type: 'domain',
             domain: d,
@@ -236,10 +250,19 @@ function mtBuildSlides() {
             bugs: mtBugsFor(d),
             blocked: mtBlockedInfo(d, allBy[k])
         };
-        (today.length ? withT : withoutT).push(s);
+        updated.push(s);
+        if (inScope) withT.push(s);
     });
-    withT.forEach(function (s) { slides.push(s); });
-    withoutT.forEach(function (s) { slides.push(s); });
+    updated.forEach(function (s) { slides.push(s); });
+    // 2026-12-04: 阻塞墙之后插一页「当日更新总览」；口径与域页一致 = 今日有更新的全部域。
+    slides.splice(1, 0, {
+        type: 'summary',
+        updated: updated.slice(),
+        missing: withoutT.slice(),
+        finished: finished.slice(),
+        inScopeCount: withT.length + withoutT.length,
+        inDeckCount: updated.length
+    });
     MMT.slides = slides;
 }
 function mtFetchTC() {
@@ -258,9 +281,11 @@ function mtRender() {
     MMT.content.innerHTML = '';
     if (!s) { MMT.content.appendChild(mtEl('div', 'mt-muted', '无数据')); return; }
     if (s.type === 'wall') mtRenderWall();
+    else if (s.type === 'summary') mtRenderSummary(s);
     else mtRenderDomain(s);
     var counter = document.getElementById('mt-page');
     if (counter) counter.textContent = (MMT.page + 1) + ' / ' + MMT.slides.length;
+    mtUpdateNav();
     MMT.content.scrollTop = 0;
 }
 // ===== 阻塞记录按条独立 (2026-10-01 v2: 拆分到"编号子项") =====
@@ -763,6 +788,108 @@ function mtRenderDomain(s) {
     MMT.content.appendChild(frag);
 }
 
+// ---------- 当日更新总览页（阻塞墙之后） ----------
+function mtSlideLabel(s) {
+    if (!s) return '';
+    if (s.type === 'wall') return '阻塞墙';
+    if (s.type === 'summary') return '当日更新总览';
+    if (s.type === 'domain') return (s.domain && s.domain.name) ? s.domain.name : '域';
+    return '页';
+}
+// 上一域/下一域按钮显示目标页的名字（域页=域名；特殊页=阻塞墙/当日更新总览），最后一页的「下一域」置灰；
+// 第 1 页（阻塞墙）没有上一页 —— 直接隐藏按钮（用户 2026-12-04：隐藏掉）
+function mtUpdateNav() {
+    if (!MMT.prevBtn || !MMT.nextBtn) return;
+    var p = MMT.slides[MMT.page - 1], n = MMT.slides[MMT.page + 1];
+    MMT.prevBtn.textContent = p ? ('◀ ' + mtSlideLabel(p)) : '◀ 上一页';
+    MMT.prevBtn.style.display = p ? '' : 'none';
+    MMT.prevBtn.disabled = false;
+    MMT.nextBtn.textContent = n ? (mtSlideLabel(n) + ' ▶') : '下一域 ▶';
+    MMT.nextBtn.disabled = !n;
+    MMT.nextBtn.style.opacity = n ? '' : '.4';
+}
+function mtRenderSummary(s) {
+    var date = MMT.date || mtToday();
+    var upd = (s && s.updated) || [];
+    var miss = (s && s.missing) || [];
+
+    var frag = document.createDocumentFragment();
+
+    var head = mtEl('div', 'mt-sum-head');
+    head.appendChild(mtEl('div', 'mt-section-title', '📋 当日更新总览 · ' + date));
+    head.appendChild(mtEl('div', 'mt-muted',
+        '今日有更新 ' + upd.length + ' 个域 · 会议范围 ' + (s.inScopeCount || 0) + ' 个域里今日未更新 ' + miss.length + ' 个（未更新不出页）'
+        + (((s && s.finished) || []).length ? ' · 已全部完成 ' + s.finished.length + ' 个域不再出页' : '')));
+    frag.appendChild(head);
+
+    if (!upd.length) {
+        frag.appendChild(mtEl('div', 'mt-muted', '今日没有任何域更新进度'));
+    } else {
+        upd.forEach(function (x) {
+            var recs = x.today || [];
+            var last = recs[recs.length - 1] || null;
+            var st = String((x.domain && x.domain.status) || '').toLowerCase();
+            var stBlocked = st === 'blocked';
+            var stText = stBlocked ? '受阻' : (st === 'completed' ? '已完成' : (st === 'in-progress' ? '进行中' : '未开始'));
+            var stKind = stBlocked ? 'bad' : (st === 'completed' ? 'ok' : (st === 'in-progress' ? 'warn' : 'info'));
+            var hasBlk = !!x.blocked || !!mtCriteriaFail(x.domain) || !!mtTcFail(x.domain);
+
+            var box = mtEl('div', 'mt-sum-item');
+            var line = mtEl('div', 'mt-sum-line');
+            line.appendChild(mtEl('span', 'mt-sum-domain', (x.domain && x.domain.name) || '—'));
+            line.appendChild(mtEl('span', 'mt-muted', ' · ' + ((x.domain && x.domain.owner) || '—')));
+            line.innerHTML += ' ' + mtBadge(stText, stKind);
+            line.innerHTML += ' ' + mtBadge('今日 ' + recs.length + ' 条', 'ok');
+            if (hasBlk) line.innerHTML += ' ' + mtBadge('⚠ 有阻塞', 'bad');
+            box.appendChild(line);
+
+            if (last) {
+                var txt = String(last.content || last.workDone || '').replace(/\s+/g, ' ').trim();
+                if (txt.length > 150) txt = txt.slice(0, 150) + '…';
+                var sub = mtEl('div', 'mt-sum-latest');
+                sub.appendChild(document.createTextNode('最新 ' + (last.time || '—') + '：' + txt));
+                var atts = (last.attachments || []).length;
+                if (atts) sub.appendChild(mtEl('span', 'mt-muted', '  📎 ' + atts));
+                box.appendChild(sub);
+                if (last.nextSteps) {
+                    var nx = String(last.nextSteps).replace(/\s+/g, ' ').trim();
+                    if (nx.length > 110) nx = nx.slice(0, 110) + '…';
+                    box.appendChild(mtEl('div', 'mt-sum-next', '→ 下一步：' + nx));
+                }
+            }
+            frag.appendChild(box);
+        });
+    }
+
+    // 已全部完成(准出全 pass/waiver) 且今日无更新 → 不出页；总览里说明「它为什么不在会议里了」
+    var fin = (s && s.finished) || [];
+    if (fin.length) {
+        frag.appendChild(mtEl('div', 'mt-section-title', '✅ 已全部完成 · 今日不再出页 (' + fin.length + ')'));
+        fin.forEach(function (x) {
+            var cs = mtCriteriaFor(x.domain);
+            var sat = cs.filter(function (c) { return c.status === 'pass' || c.status === 'waiver'; }).length;
+            var tc = (MMT.tc && MMT.tc.byComponent) ? MMT.tc.byComponent[x.domain.name] : null;
+            var box = mtEl('div', 'mt-sum-item mt-sum-done');
+            var line = mtEl('div', 'mt-sum-line');
+            line.appendChild(mtEl('span', 'mt-sum-domain', (x.domain && x.domain.name) || '—'));
+            line.appendChild(mtEl('span', 'mt-muted', ' · ' + ((x.domain && x.domain.owner) || '—')));
+            line.innerHTML += ' ' + mtBadge('已完成', 'ok');
+            if (x.domain && x.domain.endDate) line.innerHTML += ' ' + mtBadge('完成于 ' + x.domain.endDate, 'ok');
+            line.innerHTML += ' ' + mtBadge('准出 ' + sat + '/' + cs.length, 'ok');
+            if (tc && tc.total) line.innerHTML += ' ' + mtBadge('用例 ' + (tc.done || 0) + '/' + tc.total, 'warn');
+            box.appendChild(line);
+            var why = '今日无新进度，准出标准已全部满足' + (tc && tc.total ? '、测试用例 ' + (tc.done || 0) + '/' + tc.total : '') + ' → 按规则不再单独出页';
+            if (tc && tc.total && (tc.done || 0) < tc.total) why += '（用例尚未全部执行完，仍需跟进）';
+            if (x.latest) why += ' · 最后一条记录 ' + (x.latest.date || '') + ' ' + (x.latest.time || '');
+            box.appendChild(mtEl('div', 'mt-sum-latest', why));
+            frag.appendChild(box);
+        });
+    }
+
+    // 今日未更新的域不再出页、也不在总览里逐个列名（用户 2026-12-04），数量只在抬头体现
+    MMT.content.appendChild(frag);
+}
+
 // ---------- 打开 / 关闭 / 翻页 ----------
 function mtShow(page) {
     if (!MMT.open || !MMT.slides.length) return;
@@ -829,12 +956,14 @@ function openMeetingMode(opts) {
     var prevBtn = mtEl('button', 'mt-btn', '◀ 上一域');
     prevBtn.onclick = mtPrev;
     header.appendChild(prevBtn);
+    MMT.prevBtn = prevBtn;
     var counter = mtEl('span', '', '');
     counter.id = 'mt-page';
     header.appendChild(counter);
     var nextBtn = mtEl('button', 'mt-btn', '下一域 ▶');
     nextBtn.onclick = mtNext;
     header.appendChild(nextBtn);
+    MMT.nextBtn = nextBtn;
     var closeBtn = mtEl('button', 'mt-btn-red mt-btn', '✕ 退出会议');
     closeBtn.onclick = mtClose;
     header.appendChild(closeBtn);

@@ -282,6 +282,16 @@ function updateLoginUI() {
     }
     // 固定右上角用户栏同步 (登录显示/退出隐藏)
     updateTopUserBar();
+
+    // 2026-12-04: 登录成功后补启动 BU Bug tracking 自动更新 + 补一次首轮同步。
+    //   页面首载常发生在登录门之前，那次 loadDataFromAPI 被「未登录不同步」守卫拦下，登录后不会自动重来。
+    if (typeof App !== 'undefined' && App && App.currentUser) {
+        if (typeof startJiraBugAutoRefresh === 'function') startJiraBugAutoRefresh();
+        if (typeof autoRefreshJiraBugs === 'function' && !App._autoJiraBugSync) {
+            App._autoJiraBugSync = true;
+            autoRefreshJiraBugs({ reason: 'auto' });
+        }
+    }
 }
 
 async function verifyAuth() {

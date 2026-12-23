@@ -69,10 +69,13 @@ function renderDomains(domains) {
         row.appendChild(tcCell);
         
         // Notes cell (safe) — 固定列宽+超长省略+悬停显示全文, 避免长备注撑破表格排版 (2026-10-04)
+        // 备注：脏数据（字面 "undefined"/"null"）当空处理，别显示给用户
+        var _notesTxt = (domain.notes === undefined || domain.notes === null) ? '' : String(domain.notes).trim();
+        if (/^(undefined|null)$/i.test(_notesTxt)) _notesTxt = '';
         var notesCell = document.createElement('td');
         notesCell.className = 'notes-cell';
-        notesCell.textContent = domain.notes || '';
-        notesCell.title = domain.notes || '';
+        notesCell.textContent = _notesTxt;
+        notesCell.title = _notesTxt;
         row.appendChild(notesCell);
         
         // Actions cell (编辑: 仅 admin 或该 domain 的 owner 创建; 其他 domain 操作列留空=只读; 删除: 仅 admin)
@@ -121,12 +124,14 @@ function editDomain(domainId) {
     if (!canEditDomain(domain.name)) { alert('您只能编辑自己的Domain'); return; }
     
     App.currentEditDomainId = domainId;
-    document.getElementById('edit-domain-name').value = domain.name;
-    document.getElementById('edit-domain-owner').value = domain.owner;
-    document.getElementById('edit-domain-status').value = domain.status;
+    document.getElementById('edit-domain-name').value = domain.name || '';
+    document.getElementById('edit-domain-owner').value = domain.owner || '';
+    document.getElementById('edit-domain-status').value = domain.status || 'not-started';
     document.getElementById('edit-domain-start-date').value = domain.startDate || '';
     document.getElementById('edit-domain-end-date').value = domain.endDate || '';
-    document.getElementById('edit-domain-notes').value = domain.notes;
+    // ⚠ 必须 || ''：给 input.value 赋 undefined 会被浏览器转成字符串 "undefined"，
+    //   用户随手一保存就把字面 "undefined" 写回 notes（2026-12-04 备注列一堆 undefined 的根因）
+    document.getElementById('edit-domain-notes').value = domain.notes || '';
     
     // 负责人从 JIRA 用户列表选择(按 domain.jiraProject)
     loadJiraOwnerOptions(domain.jiraProject || '');
@@ -205,7 +210,10 @@ function saveEditedDomain() {
         alert('BU开始时间不能晚于BU准出时间');
         return;
     }
-    domain.notes = document.getElementById('edit-domain-notes').value.trim();
+    // 备注落库前清洗：input 里可能残留浏览器把 undefined 转成的字面 "undefined"/"null"
+    var _notesVal = (document.getElementById('edit-domain-notes').value || '').trim();
+    if (/^(undefined|null)$/i.test(_notesVal)) _notesVal = '';
+    domain.notes = _notesVal;
     
     // 本次会话编辑过该域 → 合并冲突时客户端优先 (防备注/负责人被 stale 合并丢弃, 2026-10-04)
     markDomainDirty(domain.id);
@@ -256,7 +264,20 @@ function deleteDomain(domainId) {
     // 删除仅限 admin (domain owner 无删除权限)
     if (!isAdmin()) { alert('仅管理员可删除Domain'); return; }
     if (confirm('确定要删除这个Domain吗？')) {
+        var doomed = (App.data.domains || []).filter(function(d) { return d && d.id === domainId; })[0];
+        var doomedName = doomed ? String(doomed.name || '') : '';
+        // 记删除痕迹: 服务端据此落"删除墓碑", 之后任何 stale 页面(包括本页 409 合并重试)都写不回来
+        if (typeof markDomainDeleted === 'function') markDomainDeleted(domainId, doomedName);
         App.data.domains = App.data.domains.filter(function(domain) { return domain.id !== domainId; });
+        // 同名准出标准行一起收掉 (否则页面上还留一行孤立的 SLT 准出标准)
+        if (doomedName && Array.isArray(App.data.buExitCriteria)) {
+            App.data.buExitCriteria = App.data.buExitCriteria.filter(function(c) {
+                if (!c || String(c.domain || '') !== doomedName) return true;
+                if (typeof markCriteriaDeleted === 'function') markCriteriaDeleted(c.id);
+                return false;
+            });
+            if (typeof renderBUExitCriteria === 'function') renderBUExitCriteria(App.data.buExitCriteria);
+        }
         renderDomains(App.data.domains);
         persistData();
     }
@@ -282,6 +303,8 @@ function addNewDomain() {
     };
     
     App.data.domains.push(newDomain);
+    // 本页主动新建 → 服务端据此清掉同名"删除墓碑", 允许重建同名域
+    if (typeof markDomainAdded === 'function') markDomainAdded(newDomain.id);
     renderDomains(App.data.domains);
     document.getElementById('new-domain-name').value = '';
     document.getElementById('new-domain-owner').value = '';
@@ -386,6 +409,37 @@ function buildCriteriaProgress(domainName) {
 var _tcCache = {};    // {projectId: {byComponent:{...}, updatedAt}}
 var _tcFetching = {}; // {projectId: true}
 
+// 计划链接: JIRA 基础地址由 /api/config 下发(env JIRA_BASE_URL), 首次使用时拉一次并缓存
+var _tcBasePromise = null;
+function tcEnsureJiraBase() {
+    if (App.jiraBaseUrl) return Promise.resolve(App.jiraBaseUrl);
+    if (!_tcBasePromise) {
+        _tcBasePromise = fetch('/api/config', { method: 'GET', credentials: 'same-origin', cache: 'no-store' })
+            .then(function(r) { return r.json(); })
+            .then(function(j) {
+                if (j && j.jiraBaseUrl) App.jiraBaseUrl = j.jiraBaseUrl;
+                if (j && j.phase1Projects) App.phase1Projects = j.phase1Projects;
+                return App.jiraBaseUrl || '';
+            })
+            .catch(function() { return ''; });
+    }
+    return _tcBasePromise;
+}
+
+// 把"这个域的用例来自哪个 Test Plan"挂到单元格上: 悬停显示计划, 点击打开 JIRA 计划页
+function bindTcPlanLink(cell, stats) {
+    if (!stats || !stats.plan) return;
+    cell.setAttribute('data-plan', stats.plan);
+    cell.setAttribute('data-plan-summary', stats.planSummary || '');
+    cell.style.cursor = 'pointer';
+    cell.onclick = function() {
+        tcEnsureJiraBase().then(function(base) {
+            if (base) window.open(base + stats.plan, '_blank');
+            else alert('JIRA 地址未配置(/api/config 的 jiraBaseUrl 为空), 无法打开 ' + stats.plan);
+        });
+    };
+}
+
 // 渲染单个单元格: 有统计显示 完成/执行中 + 迷你进度条, 否则占位
 function renderTcCell(cell, byComponent) {
     var name = cell.getAttribute('data-domain-name');
@@ -398,10 +452,19 @@ function renderTcCell(cell, byComponent) {
             if (String(k).toLowerCase() === lower) { stats = byComponent[k]; break; }
         }
     }
+    var planTxt = (stats && stats.plan) ? ('计划 ' + stats.plan + (stats.planSummary ? ' ' + stats.planSummary : '')) : '';
     if (!stats || stats.total === 0) {
         cell.textContent = '—';
-        // matched=false = JIRA 项目里没有该域对应组件; matched=true 则是有组件但 0 条用例
-        cell.title = (!stats || stats.matched === false) ? 'JIRA 项目中无该域对应组件' : '该域测试用例 0 条';
+        if (stats && stats.plan) {
+            // 计划已关联但计划下还没挂用例: 仍可点开核对 (不算"没关联")
+            cell.title = planTxt + ' 下暂无测试用例（点击打开计划核对）';
+            bindTcPlanLink(cell, stats);
+        } else {
+            // matched=false = JIRA 项目里既没有该域对应组件, 也没有标题含该域名的 Test Plan
+            cell.title = (!stats || stats.matched === false)
+                ? 'JIRA 项目中既无该域对应组件, 也无标题含该域名的 Test Plan'
+                : '该域测试用例 0 条';
+        }
         return;
     }
     // 进度条(对齐满足准出标准条): 颜色分段 绿=pass(通过) / 红=fail(失败) / 灰=未进行; 右侧纯数字标签 完成/总数
@@ -430,9 +493,22 @@ function renderTcCell(cell, byComponent) {
     wrap.appendChild(label);
     cell.textContent = '';
     cell.appendChild(wrap);
-    // 悬停: 按所有状态完整显示 (通过/失败/未进行/执行中/豁免)
+    // 悬停: 状态明细 + 统计口径来源(哪个计划 / 哪个组件), 点击打开计划
+    var srcTxt = (stats.source === 'domain.testPlan') ? '口径: 该域指定的 Test Plan'
+        : (stats.source === 'plan-name') ? '口径: 标题匹配的 Test Plan'
+        : (stats.source === 'component(plan-empty)') ? '口径: 按组件 ' + (stats.component || '') + ' 统计(计划内暂无用例)'
+        : (stats.source === 'component') ? '口径: 按组件 ' + (stats.component || '') + ' 统计'
+        : (String(stats.source || '').indexOf('owner-split') !== -1)
+            ? '口径: 计划 ' + (stats.plan || '') + ' 内按用例负责人拆分（本域 ' + stats.total + ' 条）'
+        : '口径: 计划';
+    var splitTxt = '';
+    if (stats.splitByOwner && stats.ownerBreakdown && stats.ownerBreakdown.length) {
+        splitTxt = '\n负责人拆分: ' + stats.ownerBreakdown.map(function (o) { return o.owner + ' ' + o.total + ' 条'; }).join(' · ');
+    }
     cell.title = '共 ' + stats.total + ' 条：通过 ' + stats.done + ' · 失败 ' + stats.fail +
-        ' · 未进行 ' + stats.todo + ' · 执行中 ' + stats.inprogress + ' · 豁免 ' + stats.waived;
+        ' · 未进行 ' + stats.todo + ' · 执行中 ' + stats.inprogress + ' · 豁免 ' + stats.waived +
+        '\n' + srcTxt + (planTxt ? ' · ' + planTxt : '') + (stats.plan ? '（点击打开计划）' : '') + splitTxt;
+    if (stats.plan) bindTcPlanLink(cell, stats);
 }
 
 // 用缓存刷新当前表格全部测试用例进度单元格 (renderDomains 重渲染后立即回填)

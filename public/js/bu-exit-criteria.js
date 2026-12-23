@@ -1,5 +1,31 @@
 // BU Exit Criteria management
 
+// ===== 准出标准行脏标记 (2026-12-06: 修 "打了 pass 一刷新就没了") =====
+// 保存是整包 POST, 409 时会合并重试。旧实现 buExitCriteria 合并方向是"同 id 客户端优先",
+// 于是一个 16:53 打开、17:17 才保存的旧页面, 会把别人 16:59~17:17 刚打的一批 pass 全部顶回 not-ready。
+// 现在只让"本页真的编辑过/删除过的行"客户端优先, 其余行一律保留服务端最新值。
+// 启动时拉 /api/config 注入运行时项目配置(JIRA 基址 / phase1 项目列表), 公开仓库不写死项目 id
+(function () {
+    try {
+        fetch('/api/config', { method: 'GET', credentials: 'same-origin', cache: 'no-store' })
+            .then(function (r) { return r.json(); })
+            .then(function (j) {
+                if (typeof App === 'undefined' || !j) return;
+                if (j.jiraBaseUrl && !App.jiraBaseUrl) App.jiraBaseUrl = j.jiraBaseUrl;
+                if (j.phase1Projects) App.phase1Projects = j.phase1Projects;
+            })
+            .catch(function () {});
+    } catch (e) { /* ignore */ }
+})();
+
+var _dirtyCriteriaIds = {};
+var _deletedCriteriaIds = {};
+function markCriteriaDirty(id) { if (id) _dirtyCriteriaIds[id] = true; }
+function markCriteriaDeleted(id) { if (id) { _deletedCriteriaIds[id] = true; delete _dirtyCriteriaIds[id]; } }
+function getDirtyCriteriaIds() { return _dirtyCriteriaIds; }
+function getDeletedCriteriaIds() { return _deletedCriteriaIds; }
+function clearCriteriaDirty() { _dirtyCriteriaIds = {}; _deletedCriteriaIds = {}; }
+
 function addNewBUExitCriteriaRow() {
     // 权限: domain owner 只能添加自己 domain 的准出标准; 普通用户只读
     var owned = ownedDomainNames();
@@ -22,10 +48,12 @@ function addNewBUExitCriteriaRow() {
         domain: defaultDomain,
         criteria: '',
         owner: defaultOwner,
-        status: 'not-ready'
+        status: 'not-ready',
+        updatedAt: Date.now()   // 服务端按行合并的依据(只在内存→服务端往返, 不参与显示)
     };
     
     App.data.buExitCriteria.push(newCriteria);
+    markCriteriaDirty(newCriteria.id);
     renderBUExitCriteria(App.data.buExitCriteria);
     persistData();
 }
@@ -36,6 +64,7 @@ function deleteBUExitCriteria(criteriaId) {
     if (criteria && !canEditDomain(criteria.domain)) { alert('您只能修改自己Domain的准出标准'); return; }
     if (confirm('确定要删除这个准出标准吗？')) {
         App.data.buExitCriteria = App.data.buExitCriteria.filter(function(criteria) { return criteria.id !== criteriaId; });
+        markCriteriaDeleted(criteriaId);
         reindexBUExitCriteria();
         renderBUExitCriteria(App.data.buExitCriteria);
         persistData();
@@ -207,7 +236,11 @@ function updateBUSuccessBanner(criteriaList) {
             var proj = App.projectsList.find(function(p) { return p.id === App.currentProject; });
             if (proj) projectName = proj.name;
         }
-        banner.textContent = '🎉 ' + projectName + ' 项目stage1顺利 Bringup 成功！';
+        // 阶段名按项目区分: phase1 项目列表由 /api/config 下发(env PHASE1_PROJECTS), 其余历史项目沿用 stage1
+        var PHASE_LABEL = {};
+        ((App.phase1Projects || []).forEach(function (pid) { PHASE_LABEL[String(pid).toLowerCase()] = 'phase1'; }));
+        var phase = PHASE_LABEL[String(App.currentProject || '').toLowerCase()] || 'stage1';
+        banner.textContent = '🎉 ' + projectName + ' 项目' + phase + '顺利 Bringup 成功！';
         banner.style.display = 'block';
         console.log('[BU-SUCCESS] banner SHOWN:', banner.textContent);
     } else {
@@ -279,7 +312,10 @@ function saveEditedBUExitCriteria() {
     criteria.criteria = document.getElementById('edit-bu-criteria-content').value.trim();
     criteria.owner = document.getElementById('edit-bu-criteria-owner').value;
     criteria.status = document.getElementById('edit-bu-criteria-status').value;
-    
+    criteria.updatedAt = Date.now();   // 本行确实被编辑 → 服务端按行合并时以本页版本为准
+
+    // 本行是本页真正编辑过的 → 409 合并时客户端优先 (其余行保留服务端最新值)
+    markCriteriaDirty(criteria.id);
     saveAndRefresh('edit-bu-exit-criteria-modal', renderBUExitCriteria, 'buExitCriteria', function() { App.currentEditBUExitCriteriaId = null; });
 }
 
@@ -320,6 +356,8 @@ function processBulkUploadBU() {
     }
     
     if (clearExisting) {
+        // 清空现有行 → 逐条记删除, 否则服务端按行合并会把这些行原样保留(回灌)
+        (App.data.buExitCriteria || []).forEach(function(c) { if (c && c.id) markCriteriaDeleted(c.id); });
         App.data.buExitCriteria = [];
     }
     
@@ -358,7 +396,8 @@ function processBulkUploadBU() {
             domain: domainName,
             criteria: criteriaText,
             owner: owner,
-            status: 'not-ready'
+            status: 'not-ready',
+            updatedAt: Date.now()
         };
         
         App.data.buExitCriteria.push(newCriteria);

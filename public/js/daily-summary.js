@@ -231,6 +231,10 @@ function renderSummaryAI(result) {
         frag.appendChild(summaryCard('🧩 各 Domain 当天状态', list));
     }
 
+    // JIRA 测试用例进度 (与人工准出标准并列)
+    var tcCardAI = buildTestcaseCard(result.skeleton && result.skeleton.testcases, ai.testcaseVerdict);
+    if (tcCardAI) frag.appendChild(tcCardAI);
+
     // 准出标准判定
     if (ai.criteriaVerdict) {
         var verdict = ai.criteriaVerdict;
@@ -369,6 +373,37 @@ function progressCellEl(dayProgress) {
     return wrap;
 }
 
+// JIRA 测试用例进度卡片 (AI tab / 数据明细 tab 共用)
+// 口径: 完成=Validated(含豁免); 用例准出 = 该域用例全部执行完(未执行0/执行中0)且无失败
+// 与 BU准出标准(人工签核项)是两套口径, 卡片里分开标注, 不合并
+function buildTestcaseCard(tc, aiVerdict) {
+    if (!tc) return null;
+    var card = summaryCard('🧪 各 Domain 测试用例进度 (JIRA' + (tc.plan ? ' ' + tc.plan : '') + ')', null,
+        tc.available ? '' : 'card-accent-yellow');
+    if (!tc.available) {
+        card.appendChild(summaryEl('div', 'summary-text muted-hint',
+            'JIRA 用例数据不可用: ' + (tc.error || '未知原因') + '（本次总结不含用例进度）'));
+        return card;
+    }
+    card.appendChild(summaryEl('div', 'summary-text',
+        '合计 ' + tc.total + ' 条：完成 ' + (tc.done + tc.waived) + ' (含豁免 ' + tc.waived + ') / 执行中 ' + tc.inprogress +
+        ' / 未执行 ' + tc.todo + ' / 失败 ' + tc.fail + ' → 完成率 ' + tc.completionRate + '%'));
+    if (aiVerdict) {
+        var vEl = summaryEl('div', 'summary-text', '🤖 ' + aiVerdict);
+        vEl.style.marginTop = '6px';
+        card.appendChild(vEl);
+    }
+    var rows = (tc.domains || []).map(function(d) {
+        var kind = !d.total ? '' : (d.state === 'fail' ? 'bad' : (d.state === 'ready' ? 'ok' : 'warn'));
+        var rate = d.total ? ((d.done + d.waived) + '/' + d.total + ' (' + d.completionRate + '%)') : '—';
+        return [d.name, d.plan || '—', rate, d.inprogress, d.todo, d.fail, { _html: statusBadgeHtml(d.stateLabel, kind) }];
+    });
+    card.appendChild(summaryTable(['Domain', 'JIRA计划', '完成/总数', '执行中', '未执行', '失败', '用例准出'], rows));
+    card.appendChild(summaryEl('div', 'summary-text muted-hint',
+        '口径: 完成=Validated, 完成/总数含豁免; 用例准出=该域用例全部执行完且无失败。与 BU准出标准(人工签核项)是两套口径。'));
+    return card;
+}
+
 // 渲染数据明细 tab
 function renderSummaryData(result) {
     var container = document.getElementById('daily-summary-content');
@@ -394,6 +429,10 @@ function renderSummaryData(result) {
     });
     domCard.appendChild(summaryTable(['Domain', '负责人', '状态', 'BU开始', 'BU准出', '今日进展 / 下一步 / 阻塞'], domRows));
     frag.appendChild(domCard);
+
+    // 1.5 JIRA 测试用例进度 (按 domain, 数据源与 Domain 概览表同一接口)
+    var tcCardData = buildTestcaseCard(skel.testcases, null);
+    if (tcCardData) frag.appendChild(tcCardData);
 
     // 2. BU准出标准
     var c = skel.criteria || { total: 0, pass: 0, fail: 0, notReady: 0, items: [] };
@@ -469,6 +508,27 @@ function buildSummaryMarkdown(result) {
         }
     });
     L.push('');
+
+    var tcMd = skel.testcases;
+    if (tcMd) {
+        L.push('## 🧪 JIRA 测试用例执行进度 (' + (tcMd.plan || '') + ')');
+        if (!tcMd.available) {
+            L.push('- JIRA 用例数据不可用: ' + (tcMd.error || '未知原因'));
+        } else {
+            L.push('- 合计 ' + tcMd.total + ' 条：完成 ' + (tcMd.done + tcMd.waived) + (tcMd.waived ? ' (含豁免 ' + tcMd.waived + ')' : '') +
+                ' / 执行中 ' + tcMd.inprogress + ' / 未执行 ' + tcMd.todo + ' / 失败 ' + tcMd.fail + ' → 完成率 ' + tcMd.completionRate + '%');
+            L.push('');
+            L.push('| Domain | JIRA计划 | 完成/总数 | 执行中 | 未执行 | 失败 | 用例准出 |');
+            L.push('| --- | --- | --- | --- | --- | --- | --- |');
+            (tcMd.domains || []).forEach(function(d) {
+                var rate = d.total ? ((d.done + d.waived) + '/' + d.total + ' (' + d.completionRate + '%)') : '—';
+                L.push('| ' + d.name + ' | ' + (d.plan || '—') + ' | ' + rate + ' | ' + d.inprogress + ' | ' + d.todo + ' | ' + d.fail + ' | ' + d.stateLabel + ' |');
+            });
+            L.push('');
+            L.push('> 口径: 完成=Validated(含豁免); 用例准出=该域用例全部执行完且无失败。与BU准出标准(人工签核项)是两套口径。');
+        }
+        L.push('');
+    }
 
     var c = skel.criteria || {};
     L.push('## ✅ BU准出标准 (' + (c.total || 0) + '条)');
@@ -586,7 +646,7 @@ async function copyDaySummaryMarkdown() {
         if (!summRes || !summRes.success) throw new Error((summRes && summRes.error) || '归纳失败');
         var summary = summRes.summary || {};
         var snapshots = summRes.snapshots || [];
-        var md = buildDaySummaryMarkdown(date, snapshots, summary, !!summRes.aiFailed);
+        var md = buildDaySummaryMarkdown(date, snapshots, summary, !!summRes.aiFailed, tcViewFromRaw(await fetchTcProgressForSummary()));
         var snapCount = snapshots.length;
         clearInterval(waitTimer);
         window._pendingDayCopy = {
@@ -618,11 +678,53 @@ function buDayOf(date, proj) {
     } catch (e) { return ''; }
 }
 
+// 取当前项目 JIRA 用例进度 (优先复用 domains.js 的 _tcCache; 未加载则按需拉一次)
+async function fetchTcProgressForSummary() {
+    var pid = App.currentProject || '';
+    try { if (typeof _tcCache !== 'undefined' && _tcCache[pid] && _tcCache[pid].byComponent) return _tcCache[pid]; } catch (e) {}
+    try {
+        var r = await apiCall('/api/data/testcase-progress?project=' + encodeURIComponent(pid), { cache: 'no-store' });
+        if (r && r.success) {
+            try { if (typeof _tcCache !== 'undefined') _tcCache[pid] = r; } catch (e2) {}
+            return r;
+        }
+    } catch (e) { console.error('[DailySummary] fetch tc progress error:', e.message); }
+    return null;
+}
+
+// JIRA 用例进度视图 (全天Markdown用): 原始 byComponent + 当前项目域列表 → 与后端 skeleton.testcases 同结构
+function tcViewFromRaw(raw) {
+    if (!raw || !raw.byComponent) return null;
+    var bc = raw.byComponent;
+    var ds = (App.data && App.data.domains) || [];
+    var plan = '', planKeys = null;
+    if (raw.projects) {
+        var pk = Object.keys(raw.projects)[0];
+        if (pk) { plan = raw.projects[pk].plan || ''; planKeys = raw.projects[pk].planKeys || null; }
+    }
+    var out = { available: true, plan: plan, planKeys: planKeys, total: 0, done: 0, fail: 0, inprogress: 0, todo: 0, waived: 0, completionRate: 0, domains: [] };
+    ds.forEach(function(d) {
+        var v = bc[d.name];
+        var total = v ? (v.total || 0) : 0, done = v ? (v.done || 0) : 0, fail = v ? (v.fail || 0) : 0;
+        var ip = v ? (v.inprogress || 0) : 0, todo = v ? (v.todo || 0) : 0, wv = v ? (v.waived || 0) : 0;
+        var stateLabel = total > 0 ? (fail > 0 ? '未通过(有失败用例)' : ((todo === 0 && ip === 0) ? '用例已全部执行' : '执行中(有未执行)')) : '无JIRA用例';
+        out.domains.push({
+            name: d.name, total: total, done: done, fail: fail, inprogress: ip, todo: todo, waived: wv,
+            completionRate: total ? Math.round((done + wv) * 100 / total) : 0, stateLabel: stateLabel
+        });
+        out.total += total; out.done += done; out.fail += fail; out.inprogress += ip; out.todo += todo; out.waived += wv;
+    });
+    out.completionRate = out.total ? Math.round((out.done + out.waived) * 100 / out.total) : 0;
+    return out;
+}
+
 // 构建"全天归纳汇总"Markdown: LLM 归纳(整体进展/亮点/风险/建议) + 实时各Domain全天动态
 // @param {string} date - 'YYYY-MM-DD'
 // @param {Array} snapshots - [{time, aiFailed, overall}] 历史时刻快照索引
 // @param {Object} summary - {dayOverview, highlights[], risks[], nextSteps[], derived}
-function buildDaySummaryMarkdown(date, snapshots, summary, aiFailed) {
+// @param {boolean} aiFailed
+// @param {Object} tc - JIRA 用例进度视图 (tcViewFromRaw 产物; 可选)
+function buildDaySummaryMarkdown(date, snapshots, summary, aiFailed, tc) {
     var L = [];
     var derived = (summary && summary.derived) || {};
     // 项目信息 (实时)
@@ -732,6 +834,25 @@ function buildDaySummaryMarkdown(date, snapshots, summary, aiFailed) {
         }
     }
     L.push('');
+
+    // 5.5 JIRA 测试用例执行进度 (与人工准出口径并列; 数据不可用则明确说明)
+    if (tc) {
+        L.push('### 🧪 测试用例执行进度 (JIRA' + (tc.plan ? ' ' + tc.plan : '') + ')');
+        L.push('- 合计 ' + tc.total + ' 条：完成 ' + (tc.done + tc.waived) + ' / 执行中 ' + tc.inprogress +
+            ' / 未执行 ' + tc.todo + ' / 失败 ' + tc.fail + ' → 完成率 ' + tc.completionRate + '%');
+        var tcWith = (tc.domains || []).filter(function(d) { return d.total > 0; });
+        if (tcWith.length) {
+            L.push('- 分域完成/总数: ' + tcWith.map(function(d) {
+                return d.name + ' ' + (d.done + d.waived) + '/' + d.total + (d.fail ? '(失败' + d.fail + ')' : '');
+            }).join(' / '));
+        }
+        var tcReady = tcWith.filter(function(d) { return d.todo === 0 && d.inprogress === 0 && d.fail === 0; }).map(function(d) { return d.name; });
+        L.push('- 用例已全部执行完的域: ' + (tcReady.length ? tcReady.join('、') : '无'));
+        var tcNo = (tc.domains || []).filter(function(d) { return !d.total; }).map(function(d) { return d.name; });
+        if (tcNo.length) L.push('- 无 JIRA 用例的域: ' + tcNo.join('、'));
+        L.push('> 用例准出=该域用例全部执行完且无失败; 与上方人工签核准出标准为两套口径。');
+        L.push('');
+    }
 
     // 6. Critical Bug (实时: critical + BU 时间轴内 + 未关闭)
     L.push('## 🔥 Critical Bug（BU 时间轴内）');

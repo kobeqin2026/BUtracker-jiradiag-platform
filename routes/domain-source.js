@@ -9,8 +9,6 @@ var auth = require('../middleware/auth');
 var projects = require('../lib/projects');
 var logger = require('../lib/logger');
 
-var loadProjectData = projects.loadProjectData;
-var saveProjectData = projects.saveProjectData;
 var logOperation = logger.logOperation;
 
 var JIRA_BASE = process.env['JIRA_BASE_URL'] || 'https://jira.example.com';
@@ -125,56 +123,60 @@ router.post('/domain-source/sync', auth.authenticateToken, async function(req, r
         var r = await jiraGet('/rest/api/2/project/' + jiraProj + '/components');
         if (!r.ok) return res.status(502).json({ success: false, error: r.error || ('JIRA HTTP ' + r.status) });
 
-        var data = await loadProjectData(projectId);
-        var existing = data.domains || [];
-        var byKey = {};  // jiraProject + '/' + jiraComponentId → domain
-        existing.forEach(function(d) {
-            if (d.jiraComponentId) byKey[d.jiraProject + '/' + d.jiraComponentId] = d;
+        // 2026-12-07: 原来是 loadProjectData() → 改 domains → saveProjectData() 整包写回,
+        // 不在任何锁内。若此刻别人正在保存准出标准/日报进度, 后写的这里会用"自己读到那一刻"的旧快照
+        // 把对方刚提交的数据整包覆盖掉。改为 mutateProjectData: 锁内重新读最新盘 → 只改 domains → 写回。
+        var synced = await projects.mutateProjectData(projectId, function(data) {
+            var existing = data.domains || [];
+            var byKey = {};  // jiraProject + '/' + jiraComponentId → domain
+            existing.forEach(function(d) {
+                if (d.jiraComponentId) byKey[d.jiraProject + '/' + d.jiraComponentId] = d;
+            });
+
+            var created = [], updated = [], errors = [];
+            r.data.forEach(function(c) {
+                try {
+                    var leadName = (c.lead && (c.lead.displayName || c.lead.name)) || '';
+                    var key = jiraProj + '/' + c.id;
+                    var d = byKey[key];
+                    if (!d) {
+                        // 同源同名的历史 domain(无 jiraComponentId 或旧源) → 绑到当前源
+                        d = existing.find(function(x) {
+                            return !x.jiraComponentId && (x.name || '').toLowerCase() === (c.name || '').toLowerCase();
+                        });
+                        if (d) { d.jiraComponentId = String(c.id); d.jiraProject = jiraProj; }
+                    }
+                    if (d) {
+                        if (leadName && d.owner !== leadName) d.owner = leadName;
+                        if (c.description && d.notes !== c.description) d.notes = c.description;
+                        d.jiraLeadKey = (c.lead && c.lead.name) || d.jiraLeadKey || '';
+                        d.jiraProject = jiraProj;
+                        d.syncedAt = new Date().toISOString();
+                        updated.push(c.name);
+                    } else {
+                        existing.push({
+                            id: 'domain-' + String(existing.length + 1),
+                            name: c.name,
+                            owner: leadName,
+                            status: 'not-started',
+                            notes: c.description || '',
+                            jiraComponentId: String(c.id),
+                            jiraProject: jiraProj,
+                            jiraLeadKey: (c.lead && c.lead.name) || '',
+                            syncedAt: new Date().toISOString()
+                        });
+                        created.push(c.name);
+                    }
+                } catch (e) { errors.push(c.name + ': ' + e.message); }
+            });
+
+            data.domains = existing;
+            return { created: created, updated: updated, errors: errors };
         });
 
-        var created = [], updated = [], errors = [];
-        r.data.forEach(function(c) {
-            try {
-                var leadName = (c.lead && (c.lead.displayName || c.lead.name)) || '';
-                var key = jiraProj + '/' + c.id;
-                var d = byKey[key];
-                if (!d) {
-                    // 同源同名的历史 domain(无 jiraComponentId 或旧源) → 绑到当前源
-                    d = existing.find(function(x) {
-                        return !x.jiraComponentId && (x.name || '').toLowerCase() === (c.name || '').toLowerCase();
-                    });
-                    if (d) { d.jiraComponentId = String(c.id); d.jiraProject = jiraProj; }
-                }
-                if (d) {
-                    if (leadName && d.owner !== leadName) d.owner = leadName;
-                    if (c.description && d.notes !== c.description) d.notes = c.description;
-                    d.jiraLeadKey = (c.lead && c.lead.name) || d.jiraLeadKey || '';
-                    d.jiraProject = jiraProj;
-                    d.syncedAt = new Date().toISOString();
-                    updated.push(c.name);
-                } else {
-                    existing.push({
-                        id: 'domain-' + String(existing.length + 1),
-                        name: c.name,
-                        owner: leadName,
-                        status: 'not-started',
-                        notes: c.description || '',
-                        jiraComponentId: String(c.id),
-                        jiraProject: jiraProj,
-                        jiraLeadKey: (c.lead && c.lead.name) || '',
-                        syncedAt: new Date().toISOString()
-                    });
-                    created.push(c.name);
-                }
-            } catch (e) { errors.push(c.name + ': ' + e.message); }
-        });
-
-        data.domains = existing;
-        data.lastUpdated = new Date().toLocaleString('zh-CN');
-        await saveProjectData(projectId, data);
         logOperation(req.user.username, 'SYNC', 'domains', { projectId: projectId, jiraProject: jiraProj, componentCount: r.data.length });
 
-        res.json({ success: true, source: jiraProj, summary: { created: created, updated: updated, errors: errors, total: r.data.length } });
+        res.json({ success: true, source: jiraProj, summary: { created: synced.created, updated: synced.updated, errors: synced.errors, total: r.data.length } });
     } catch (e) {
         res.status(500).json({ success: false, error: e.message });
     }

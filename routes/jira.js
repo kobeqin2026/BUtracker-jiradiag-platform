@@ -342,40 +342,56 @@ var selectedProject;
         // by bugId 去重: 已存在→更新 JIRA 来源字段(保留原 id 与本地补充的 debugProgress), 不存在→新增
         if (req.body && req.body.persistProjectId) {
             var pid = req.body.persistProjectId;
-            var projData = await projects.loadProjectData(pid);
-            var existing = Array.isArray(projData.bugs) ? projData.bugs : [];
-            var bugIndex = {};
-            existing.forEach(function(x) { bugIndex[x.bugId] = x; });
-            // 2026-09-30: domain 归一为项目域概览名(组件名匹配域, 忽略大小写/空白) → 显示与域概览一致(如 SW 组件→SW Model 域)
-            function normDomainKey(s) { return String(s || '').trim().toLowerCase().replace(/[\s\-\/]/g, ''); }
-            var domAlias = {};
-            (Array.isArray(projData.domains) ? projData.domains : []).forEach(function(dm) {
-                var k = normDomainKey(dm.name);
-                if (k && !domAlias[k]) domAlias[k] = dm.name;
+            var imported = 0, updated = 0, unchanged = 0, changed = false, syncVersion = null;
+            // 2026-12-07: 改成锁内原子"读最新 → 只 upsert bugs → 写回"。
+            // 原来 loadProjectData() 之后直接 saveProjectData() 整包写回, 若期间别人保存了准出标准/进度,
+            // 这次同步会把它们按自己读盘那一刻的旧值写回去(丢 pass)。JIRA 同步只负责 bugs, 不该动别的板块。
+            await projects.mutateProjectData(pid, function (projData) {
+                var existing = Array.isArray(projData.bugs) ? projData.bugs : [];
+                var bugIndex = {};
+                existing.forEach(function(x) { bugIndex[x.bugId] = x; });
+                // 2026-09-30: domain 归一为项目域概览名(组件名匹配域, 忽略大小写/空白) → 显示与域概览一致(如 SW 组件→SW Model 域)
+                function normDomainKey(s) { return String(s || '').trim().toLowerCase().replace(/[\s\-\/]/g, ''); }
+                var domAlias = {};
+                (Array.isArray(projData.domains) ? projData.domains : []).forEach(function(dm) {
+                    var k = normDomainKey(dm.name);
+                    if (k && !domAlias[k]) domAlias[k] = dm.name;
+                });
+                imported = 0; updated = 0; unchanged = 0;
+                bugs.forEach(function(b) {
+                    var dk = normDomainKey(b.domain);
+                    if (dk && domAlias[dk]) b.domain = domAlias[dk];
+                    var ex = bugIndex[b.bugId];
+                    if (ex) {
+                        // 覆盖 JIRA 来源字段, 但保留原 id(稳定关联) 与本地补充的 debugProgress/debugProgressSource/debugProgressUpdatedAt
+                        // 2026-12-06: 逐字段比对, 只有真有变化才算 updated —— 页面每次加载都会调本接口,
+                        //   无脑 updated++ 会让"没有变化"也写盘 + bump version, 把其它开着的页面全变成 stale(409 频发)。
+                        var rowChanged = false;
+                        Object.keys(b).forEach(function(k) {
+                            if (k === 'id') return;
+                            var nv = b[k], ov = ex[k];
+                            var same = (nv !== null && typeof nv === 'object') ? (JSON.stringify(nv) === JSON.stringify(ov)) : (nv === ov);
+                            if (!same) { ex[k] = nv; rowChanged = true; }
+                        });
+                        if (rowChanged) updated++; else unchanged++;
+                    } else {
+                        existing.push(b);
+                        bugIndex[b.bugId] = b;
+                        imported++;
+                    }
+                });
+                projData.bugs = existing;
+                changed = (imported + updated) > 0;
+                syncVersion = projData.version;
+                if (!changed) return { skip: true };   // 无变化 → 不写盘/不推进版本号
+                // 2026-10-02: 同步写确需推进版本号——auto-sync 每次页面加载都会写, 若不 bump version,
+                //   已连接旧快照客户端的整包保存(version 与 server 一致)会直接覆盖本次同步的改动(lost update)。
+                projData.version = (typeof projData.version === 'number' ? projData.version : 0) + 1;
+                syncVersion = projData.version;
+                return {};
             });
-            var imported = 0, updated = 0;
-            bugs.forEach(function(b) {
-                var dk = normDomainKey(b.domain);
-                if (dk && domAlias[dk]) b.domain = domAlias[dk];
-                var ex = bugIndex[b.bugId];
-                if (ex) {
-                    // 覆盖 JIRA 来源字段, 但保留原 id(稳定关联) 与本地补充的 debugProgress/debugProgressSource/debugProgressUpdatedAt
-                    Object.keys(b).forEach(function(k) { if (k !== 'id') ex[k] = b[k]; });
-                    updated++;
-                } else {
-                    existing.push(b);
-                    bugIndex[b.bugId] = b;
-                    imported++;
-                }
-            });
-            projData.bugs = existing;
-            projData.lastUpdated = new Date().toLocaleString();
-            // 2026-10-02: 同步写也需推进版本号——auto-sync 现在每次页面加载都会写, 若不 bump version,
-            //   已连接旧快照客户端的整包保存(version 与 server 一致)会直接覆盖本次同步的改动(lost update)。
-            //   bump 后旧客户端下次保存拿到 409"数据已更新请刷新", 不会丢。
-            projData.version = (typeof projData.version === 'number' ? projData.version : 0) + 1;
-            await projects.saveProjectData(pid, projData);
-            console.log('[JIRA] sync to project ' + pid + ': imported=' + imported + ' updated=' + updated);
+            console.log('[JIRA] sync to project ' + pid + ': imported=' + imported + ' updated=' + updated + ' unchanged=' + unchanged +
+                (changed ? (' (written, version=' + syncVersion + ')') : ' — 跳过写盘/版本号'));
             res.json({
                 success: true,
                 bugs: bugs,
@@ -383,7 +399,12 @@ var selectedProject;
                 project: selectedProject || null,
                 imported: imported,
                 updated: updated,
-                message: '成功从JIRA获取 ' + bugs.length + ' 条Bug (新增 ' + imported + ' / 更新 ' + updated + ')'
+                unchanged: unchanged,
+                changed: changed,
+                version: syncVersion,
+                message: changed
+                    ? '成功从JIRA获取 ' + bugs.length + ' 条Bug (新增 ' + imported + ' / 更新 ' + updated + ')'
+                    : 'JIRA 数据无变化 (' + unchanged + ' 条与本地一致)，未写盘'
             });
             return;
         }
@@ -561,39 +582,89 @@ async function fetchBugCommentsForProgress(authHeader, jiraKey, needIssueFields)
     };
 }
 
+/* 人工结论覆盖表：data/silicon-overrides.json —— 团队会议已有明确结论的单，优先于 LLM 推断。
+   格式：{ "DEMO-123": { "risk": "high", "basis": "物理制造缺陷，FT 筛片 harvest", "note": "..." } }
+   （旧字段 siliconRelated: YES/NO 仍兼容，按 YES→medium / NO→low 映射）
+   改文件即生效（按 mtime 重载），无需重启。 */
+var SILICON_OVERRIDE_PATH = require('path').join(__dirname, '..', 'data', 'silicon-overrides.json');
+var _siliconOv = { mtime: 0, map: {} };
+function loadSiliconOverrides() {
+    try {
+        var fs = require('fs');
+        var st = fs.statSync(SILICON_OVERRIDE_PATH);
+        if (st.mtimeMs !== _siliconOv.mtime) {
+            var raw = JSON.parse(fs.readFileSync(SILICON_OVERRIDE_PATH, 'utf8')) || {};
+            _siliconOv = { mtime: st.mtimeMs, map: raw };
+        }
+    } catch (e) { /* 文件缺失/解析失败 → 空表，走 LLM 判定 */ }
+    return _siliconOv.map;
+}
+function applySiliconOverride(key, out) {
+    var o = loadSiliconOverrides()[String(key || '').toUpperCase()] || loadSiliconOverrides()[key];
+    if (!o) return out;
+    var v = String(o.risk || '').toUpperCase();
+    if (!v) {
+        // 兼容旧布尔结论：siliconRelated YES→medium（silicon 相关但非 respin）、NO→low
+        var legacy = String(o.siliconRelated || o.value || '').toUpperCase();
+        if (legacy === 'YES') v = 'MEDIUM';
+        else if (legacy === 'NO') v = 'LOW';
+    }
+    if (['LOW', 'MEDIUM', 'HIGH'].indexOf(v) < 0) return out;
+    out.siliconRisk = v;
+    out.siliconSource = 'manual';
+    if (o.note) out.siliconNote = String(o.note);
+    return out;
+}
+
 async function summarizeOneBugProgress(authHeader, item, force) {
     var jiraKey = item.key;
     var info = await fetchBugCommentsForProgress(authHeader, jiraKey, !item.summary);
     var summaryText = item.summary || info.issueSummary || '';
+    var noComments = !info.comments.length;
+    var lastCommentId = info.lastCommentId || '';
 
-    if (!info.comments.length) {
-        return { key: jiraKey, summary: '', noComments: true, commentCount: 0,
-                 lastCommentDate: '', cached: false };
-    }
-
-    // 评论未变 + 未过期 → 直接复用
+    // 评论未变 + 未过期 → 直接复用（v=4: 新判据 low/medium/high + 无评论也给等级）
     var cached = bugProgressCache.get(jiraKey);
-    if (!force && cached && cached.lastCommentId === info.lastCommentId &&
+    if (!force && cached && cached.v === 4 && (cached.lastCommentId || '') === lastCommentId &&
         (Date.now() - cached.updatedAt) < BUG_PROGRESS_CACHE_TTL) {
-        return { key: jiraKey, summary: cached.summary, noComments: false,
+        return applySiliconOverride(jiraKey, { key: jiraKey, summary: cached.summary,
+                 noComments: !!cached.noComments,
                  commentCount: info.commentCount, lastCommentDate: cached.lastCommentDate,
-                 cached: true };
+                 siliconRisk: cached.siliconRisk || '',
+                 cached: true });
     }
 
+    // 无评论时 diagnosis 只用标题+描述直接给等级（不需要依据）
     var result = await diagnosis.summarizeDebugProgress(
         jiraKey, summaryText, info.comments, item.description || '', ''
     );
     var summary = (result && result.summary) ? String(result.summary).trim() : '';
+    var siliconRisk = (result && result.siliconRisk) ? String(result.siliconRisk).toUpperCase() : '';
+    if (['LOW', 'MEDIUM', 'HIGH'].indexOf(siliconRisk) < 0) siliconRisk = '';
+    // 风险等级钉住：评论没变就沿用已持久化的判定，不让 LLM 每半小时重新掷骰子
+    // （2026-12-14 实测同一张单 1873 从 HIGH 漂到 MEDIUM，导致 8088 导出与 8089 纪要口径打架）
+    var pinned = loadRiskCache()[jiraKey] || {};
+    if (pinned.risk && pinned.lastCommentId && pinned.lastCommentId === lastCommentId) {
+        siliconRisk = String(pinned.risk).toUpperCase();
+    } else if (cached && (cached.siliconRisk || '') && (cached.lastCommentId || '') === lastCommentId) {
+        siliconRisk = String(cached.siliconRisk).toUpperCase();
+    }
+    // 持久化到 data/silicon-risk-cache.json：8088 导出 / 8089 会议纪要共用同一份判定结果
+    if (siliconRisk) rememberSiliconRisk(jiraKey, siliconRisk, 'llm', lastCommentId);
     bugProgressCache.set(jiraKey, {
-        lastCommentId: info.lastCommentId,
+        v: 4,
+        lastCommentId: lastCommentId,
         summary: summary,
         lastCommentDate: info.lastCommentDate,
         commentCount: info.commentCount,
+        noComments: noComments,
+        siliconRisk: siliconRisk,
         updatedAt: Date.now()
     });
-    return { key: jiraKey, summary: summary, noComments: false,
+    return applySiliconOverride(jiraKey, { key: jiraKey, summary: summary, noComments: noComments,
              commentCount: info.commentCount, lastCommentDate: info.lastCommentDate,
-             cached: false };
+             siliconRisk: siliconRisk,
+             cached: false });
 }
 
 /**
@@ -604,9 +675,9 @@ async function summarizeOneBugProgress(authHeader, item, force) {
  */
 /**
  * POST /api/data/bug-details-export
- * Body: { groups: [{ name, rows: [{key, description, priority, component, assignee, progress}] }], filename? }
+ * Body: { groups: [{ name, rows: [{key, description, priority, status, risk, component, assignee, progress}] }], filename? }
  * 每组一个 worksheet（Excel 底部就是两个 tab），列固定为:
- * Index / JIRA ID / Description / Priority / Age(days) / Silent(days) / Component / Assignee / Debug Progress
+ * Index / JIRA ID / Description / Priority / 状态 / Risk to silicon / Age(days) / Silent(days) / Component / Assignee / Debug Progress
  * 返回 xlsx 二进制（Content-Disposition: attachment）
  */
 router.post('/bug-details-export', auth.authenticateToken, function(req, res) {
@@ -617,7 +688,8 @@ router.post('/bug-details-export', auth.authenticateToken, function(req, res) {
         if (!groups.length) {
             return res.status(400).json({ success: false, error: '没有可导出的分组' });
         }
-        var headers = ['Index', 'JIRA ID', 'Description', 'Priority', 'Age(days)', 'Silent(days)', 'Component', 'Assignee', 'Debug Progress'];
+        var headers = ['Index', 'JIRA ID', 'Description', 'Priority', '状态', 'Risk to silicon',
+                       'Age(days)', 'Silent(days)', 'Component', 'Assignee', 'Debug Progress'];
         var wb = XLSX.utils.book_new();
         groups.forEach(function(g) {
             var sheetName = String(g.name || 'Sheet')
@@ -630,6 +702,8 @@ router.post('/bug-details-export', auth.authenticateToken, function(req, res) {
                     r.key || '',
                     r.description || '',
                     r.priority || '',
+                    r.status || '',
+                    r.risk || '',
                     (r.age === undefined || r.age === null) ? '' : r.age,
                     (r.silent === undefined || r.silent === null) ? '' : r.silent,
                     r.component || '',
@@ -638,7 +712,8 @@ router.post('/bug-details-export', auth.authenticateToken, function(req, res) {
                 ]);
             });
             var ws = XLSX.utils.aoa_to_sheet(aoa);
-            ws['!cols'] = [{ wch: 6 }, { wch: 14 }, { wch: 62 }, { wch: 10 }, { wch: 10 }, { wch: 12 }, { wch: 14 }, { wch: 24 }, { wch: 90 }];
+            ws['!cols'] = [{ wch: 6 }, { wch: 14 }, { wch: 62 }, { wch: 10 }, { wch: 10 }, { wch: 12 },
+                           { wch: 10 }, { wch: 12 }, { wch: 14 }, { wch: 24 }, { wch: 90 }];
             XLSX.utils.book_append_sheet(wb, ws, sheetName);
         });
         var buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
@@ -2670,12 +2745,13 @@ async function buildSlaReminder(authHeader, project, opts) {
     return mail;
 }
 
-/** GET /api/data/sla-reminder?project=BR288Y —— 每周提醒邮件（每人一封 + 总览） */
+/** GET /api/data/sla-reminder?project=<PROJECT> —— 每周提醒邮件（每人一封 + 总览） */
 router.get('/sla-reminder', auth.authenticateToken, async function (req, res) {
     try {
         var authHeader = getAuthHeader();
         if (!authHeader) return res.status(500).json({ success: false, error: 'JIRA 认证未配置' });
-        var project = req.query.project || (jiraConfig.jql.match(/project\s*=\s*"?([A-Za-z0-9]+)"?/) || [])[1] || 'BR288Y';
+        var project = req.query.project || (jiraConfig.jql.match(/project\s*=\s*"?([A-Za-z0-9]+)"?/) || [])[1] ||
+            ((process.env.BUG_PROJECTS || '').split(',')[0] || '').trim() || '';
         var mail = await buildSlaReminder(authHeader, project, { force: req.query.force === '1' });
         res.set('Cache-Control', 'no-store');
         res.json({
@@ -2683,7 +2759,8 @@ router.get('/sla-reminder', auth.authenticateToken, async function (req, res) {
             counts: mail.counts,
             recipients: mail.recipients.map(function (r) {
                 return { owner: r.owner, email: r.email, subject: r.subject, count: r.count,
-                         silentCount: r.silentCount, fixCount: r.fixCount, html: r.html, text: r.text };
+                         silentCount: r.silentCount, fixCount: r.fixCount, pausedCount: r.pausedCount,
+                         html: r.html, text: r.text };
             }),
             overview: mail.overview
         });
@@ -2693,12 +2770,12 @@ router.get('/sla-reminder', auth.authenticateToken, async function (req, res) {
     }
 });
 
-/** GET /api/data/sla-reminder/eml?project=BR288Y&scope=overview|owner:<name> —— 下载 .eml（Outlook 双击可打开） */
+/** GET /api/data/sla-reminder/eml?project=<PROJECT>&scope=overview|owner:<name> —— 下载 .eml（Outlook 双击可打开） */
 router.get('/sla-reminder/eml', auth.authenticateToken, async function (req, res) {
     try {
         var authHeader = getAuthHeader();
         if (!authHeader) return res.status(500).json({ success: false, error: 'JIRA 认证未配置' });
-        var project = req.query.project || 'BR288Y';
+        var project = req.query.project || ((process.env.BUG_PROJECTS || '').split(',')[0] || '').trim() || '';
         var scope = String(req.query.scope || 'overview');
         var mail = await buildSlaReminder(authHeader, project, {});
         var item = null;
@@ -2716,6 +2793,217 @@ router.get('/sla-reminder/eml', auth.authenticateToken, async function (req, res
         res.set('Content-Type', 'message/rfc822; charset=UTF-8');
         res.set('Content-Disposition', 'attachment; filename="' + name + '"');
         res.send(Buffer.from(eml, 'utf8'));
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+// ============================================================
+// 未关闭 Highest/High Bug 列表 + Risk to silicon（2026-12-11）
+// 1) jira-dashboard「📋 导出未关闭 Highest/High」用它取列表（POST /open-high-bugs）
+// 2) 8089 会议纪要经 loopback 调 /silicon-risk-evaluate，复用同一套 LLM 判定 + 人工覆盖表，
+//    避免两个系统各自判一次导致口径不一致
+// ============================================================
+var RISK_CACHE_PATH = path.join(__dirname, '..', 'data', 'silicon-risk-cache.json');
+var _riskCache = { mtime: 0, map: {} };
+var _riskSaveTimer = null;
+
+function loadRiskCache() {
+    try {
+        var st = fs.statSync(RISK_CACHE_PATH);
+        if (st.mtimeMs !== _riskCache.mtime) {
+            _riskCache = { mtime: st.mtimeMs, map: JSON.parse(fs.readFileSync(RISK_CACHE_PATH, 'utf8')) || {} };
+        }
+    } catch (e) { /* 文件不存在 → 空表 */ }
+    return _riskCache.map;
+}
+
+function persistRiskCacheSoon() {
+    if (_riskSaveTimer) return;
+    _riskSaveTimer = setTimeout(function() {
+        _riskSaveTimer = null;
+        try {
+            var tmp = RISK_CACHE_PATH + '.tmp';
+            fs.writeFileSync(tmp, JSON.stringify(_riskCache.map, null, 1));
+            fs.renameSync(tmp, RISK_CACHE_PATH);
+        } catch (e) { console.error('[SiliconRiskCache] save failed:', e.message); }
+    }, 1500);
+}
+
+function rememberSiliconRisk(key, risk, source, lastCommentId) {
+    if (!key || ['LOW', 'MEDIUM', 'HIGH'].indexOf(risk) < 0) return;
+    // 人工结论表优先：有 manual 结论的单不写 LLM 值，避免两套口径互相覆盖
+    if (loadSiliconOverrides()[key]) return;
+    var map = loadRiskCache();
+    var prev = map[key] || {};
+    if (prev.risk === risk && prev.source === source && (prev.lastCommentId || '') === (lastCommentId || '')) return;
+    map[key] = { risk: risk, source: source || 'llm', lastCommentId: lastCommentId || '',
+                 updatedAt: new Date().toISOString() };
+    _riskCache.mtime = 0;   // 让下次 load 以内存为准（内存就是最新）
+    _riskCache.map = map;
+    persistRiskCacheSoon();
+}
+
+/** 合并：人工结论表(优先级最高) + 持久化缓存 */
+function mergedSiliconRiskMap() {
+    var out = {};
+    var cache = loadRiskCache();
+    Object.keys(cache).forEach(function(k) {
+        if (cache[k] && cache[k].risk) out[k] = { risk: cache[k].risk, source: cache[k].source || 'llm' };
+    });
+    var ov = loadSiliconOverrides();
+    Object.keys(ov || {}).forEach(function(k) {
+        var one = applySiliconOverride(k, {});
+        if (one && one.siliconRisk) out[k] = { risk: one.siliconRisk, source: 'manual' };
+    });
+    return out;
+}
+
+function isLoopback(req) {
+    // 只放行「进程内直连 127.0.0.1」的调用（8089 会议纪要专用）：
+    // 1) 对端必须是回环地址；2) 不能带反代头；3) Host 必须是 127.0.0.1/localhost
+    //    —— 经 nginx(8088) 转发进来的请求 Host 是 10.x/域名，即使 remoteAddress 是 127.0.0.1 也会被拒
+    var ip = String((req.socket && req.socket.remoteAddress) || req.ip || '');
+    if (!(ip === '::1' || ip === '127.0.0.1' || ip === '::ffff:127.0.0.1' || ip === 'localhost')) return false;
+    if (req.headers['x-forwarded-for'] || req.headers['x-real-ip']) return false;
+    var host = String(req.headers.host || '').toLowerCase();
+    return host.indexOf('127.0.0.1') === 0 || host.indexOf('localhost') === 0;
+}
+
+/** 未关闭 Highest/High：直查 JIRA（不受表格筛选影响） */
+function fetchOpenHighBugs(authHeader, project) {
+    var jql = 'project = ' + sanitizeJiraKey(project)
+        + ' AND issuetype = Bug AND priority in (Highest, High)'
+        + ' AND status not in (Done, Closed, Rejected)'
+        + ' ORDER BY priority DESC, created DESC';
+    var fields = 'summary,status,priority,assignee,components,customfield_11921,customfield_11903,created,updated';
+    var opts = jiraBaseOptions(authHeader);
+    opts.path = '/rest/api/2/search?jql=' + encodeURIComponent(jql)
+        + '&fields=' + encodeURIComponent(fields) + '&maxResults=200';
+    return makeRequest(opts).then(function(d) {
+        var issues = (d && d.issues) || [];
+        return issues.map(function(it) {
+            var f = it.fields || {};
+            var pri = (f.priority || {}).name || '';
+            var sev = f.customfield_11921;
+            sev = (sev && typeof sev === 'object') ? (sev.value || sev.name || '') : (sev || '');
+            // 严重性：Bug Severity 自定义字段优先；未填回退 JIRA Priority（与 dashboard 的 severity 口径一致）
+            if (!sev) sev = mapPriority(f.priority).replace(/^./, function(c) { return c.toUpperCase(); });
+            var domain = (f.components && f.components[0] && f.components[0].name) || '';
+            if (!domain) {
+                var fd = f.customfield_11903;
+                domain = (fd && typeof fd === 'object') ? (fd.value || fd.name || '') : (fd || '');
+            }
+            var a = f.assignee || {};
+            return {
+                key: it.key,
+                title: f.summary || '',
+                status: (f.status || {}).name || '',
+                severity: sev,
+                owner: a.displayName || a.name || 'TBD',
+                domain: domain || 'TBD',
+                priority: pri,
+                jiraUrl: jiraConfig.baseUrl.replace(/\/$/, '') + '/browse/' + it.key,
+                created: (f.created || '').slice(0, 10)
+            };
+        });
+    });
+}
+
+/** POST /api/data/open-high-bugs  { project } -> { success, rows: [...] } */
+router.post('/open-high-bugs', auth.authenticateToken, async function(req, res) {
+    try {
+        var authHeader = getAuthHeader();
+        if (!authHeader) return res.status(500).json({ success: false, error: 'JIRA认证未配置' });
+        var project = sanitizeJiraKey((req.body && req.body.project) || '');
+        var rows = await fetchOpenHighBugs(authHeader, project);
+        res.set('Cache-Control', 'no-store');
+        res.json({ success: true, project: project, count: rows.length, rows: rows });
+    } catch (e) {
+        console.error('[OpenHighBugs] failed:', e.message);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+/** POST /api/data/open-high-bugs-export  { groups: [{name, rows:[{key,title,status,severity,owner,domain,risk}]}] } */
+router.post('/open-high-bugs-export', auth.authenticateToken, function(req, res) {
+    try {
+        var XLSX = require('xlsx');
+        var body = req.body || {};
+        var groups = Array.isArray(body.groups) ? body.groups : [];
+        if (!groups.length) return res.status(400).json({ success: false, error: '没有可导出的分组' });
+        var headers = ['Key', '标题', '状态', '严重性', '负责人', 'Domain', 'Risk to silicon'];
+        var wb = XLSX.utils.book_new();
+        groups.forEach(function(g) {
+            var sheetName = String(g.name || 'Sheet').replace(/[\\\/\?\*\[\]:]/g, '_').substring(0, 31) || 'Sheet';
+            var aoa = [headers];
+            (g.rows || []).forEach(function(r) {
+                aoa.push([r.key || '', r.title || '', r.status || '', r.severity || '',
+                          r.owner || '', r.domain || '', r.risk || '']);
+            });
+            var ws = XLSX.utils.aoa_to_sheet(aoa);
+            ws['!cols'] = [{ wch: 14 }, { wch: 70 }, { wch: 12 }, { wch: 10 }, { wch: 24 }, { wch: 12 }, { wch: 16 }];
+            XLSX.utils.book_append_sheet(wb, ws, sheetName);
+        });
+        var buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+        var d = new Date();
+        var pad = function(n) { return ('0' + n).slice(-2); };
+        var ascii = 'JIRA-open-Highest-High-' + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + '-'
+            + pad(d.getHours()) + pad(d.getMinutes()) + '.xlsx';
+        var cn = body.filename ? String(body.filename).replace(/[^\w\u4e00-\u9fa5\.\-]/g, '_') : ascii;
+        res.set('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        res.set('Content-Disposition', 'attachment; filename="' + ascii + '"; filename*=UTF-8\'\'' + encodeURIComponent(cn));
+        res.set('Cache-Control', 'no-store');
+        res.send(buf);
+    } catch (e) {
+        console.error('[OpenHighBugsExport] failed:', e.message);
+        res.status(500).json({ success: false, error: '生成 Excel 失败: ' + e.message });
+    }
+});
+
+/** GET /api/data/silicon-risk-map  —— 仅本机（8089 会议纪要）可读 */
+router.get('/silicon-risk-map', function(req, res) {
+    if (!isLoopback(req)) return res.status(403).json({ success: false, error: 'only loopback' });
+    res.set('Cache-Control', 'no-store');
+    res.json({ success: true, generatedAt: new Date().toISOString(), map: mergedSiliconRiskMap() });
+});
+
+/** POST /api/data/silicon-risk-evaluate { items:[{key,summary,description}] } —— 仅本机可调 */
+router.post('/silicon-risk-evaluate', async function(req, res) {
+    if (!isLoopback(req)) return res.status(403).json({ success: false, error: 'only loopback' });
+    try {
+        var authHeader = getAuthHeader();
+        if (!authHeader) return res.status(500).json({ success: false, error: 'JIRA认证未配置' });
+        var items = Array.isArray(req.body && req.body.items) ? req.body.items : [];
+        items = items.filter(function(it) { return it && /^[A-Za-z0-9]+-\d+$/.test(String(it.key || '')); })
+            .map(function(it) { return { key: String(it.key), summary: it.summary || '', description: it.description || '' }; })
+            .slice(0, 200);
+        if (!items.length) return res.status(400).json({ success: false, error: '没有有效的 JIRA Key' });
+        var out = {};
+        var stats = { total: items.length, summarized: 0, cached: 0, failed: 0 };
+        var cursor = 0;
+        async function worker() {
+            while (cursor < items.length) {
+                var item = items[cursor++];
+                try {
+                    var r = await summarizeOneBugProgress(authHeader, item, false);
+                    var lv = String(r.siliconRisk || '').toUpperCase();
+                    out[r.key] = {
+                        risk: lv,
+                        source: r.siliconSource === 'manual' ? 'manual' : 'llm',
+                        noComments: !!r.noComments
+                    };
+                    if (r.cached) stats.cached++; else stats.summarized++;
+                } catch (e) {
+                    out[item.key] = { risk: '', error: e.message };
+                    stats.failed++;
+                }
+            }
+        }
+        var workers = [];
+        for (var w = 0; w < Math.min(BUG_PROGRESS_CONCURRENCY, items.length); w++) workers.push(worker());
+        await Promise.all(workers);
+        res.json({ success: true, results: out, stats: stats });
     } catch (e) {
         res.status(500).json({ success: false, error: e.message });
     }

@@ -402,6 +402,8 @@ function clearDashboard() {
     document.getElementById('charts-grid').style.display = 'none';
     var bugTable = document.getElementById('bug-table-section');
     if (bugTable) bugTable.style.display = 'none';
+    var triagePanel = document.getElementById('triage-panel');
+    if (triagePanel) triagePanel.style.display = 'none';
     var trendSection = document.getElementById('trend-section');
     if (trendSection) trendSection.style.display = 'none';
 
@@ -517,6 +519,7 @@ async function fetchDashboardData(opts) {
             try { renderBugTable(Dashboard.allBugs); } catch (e3) { console.warn('[Dashboard] renderBugTable:', e3.message); }
             try { renderCharts(data.charts); } catch (e4) { console.warn('[Dashboard] renderCharts:', e4.message); }
             try { renderSlaPanel(Dashboard.allBugs); } catch (e5) { console.warn('[Dashboard] renderSlaPanel:', e5.message); }
+            try { triageLoad(); } catch (e6) { console.warn('[Dashboard] triageLoad:', e6.message); }
 
             var nowStr = new Date().toLocaleString('zh-CN');
             Dashboard.lastRefreshAt = nowStr;
@@ -554,7 +557,8 @@ function renderKPI(stats) {
     renderNoPrioKpi();
 }
 
-/* 所有 Bug 都必须设置优先级：未关闭且 JIRA 优先级为空的单在这里计数（>0 标红），点卡片 → 明细表筛出它们 */
+/* 所有 Bug 都必须设置优先级：未关闭且 JIRA 优先级为空的单在这里计数（>0 才显示卡片并标红），点卡片 → 明细表筛出它们；
+   计数为 0 时整张卡片隐藏（"0 优先级未设置"无信息量，占位噪音） */
 function renderNoPrioKpi() {
     var openNoPrio = (Dashboard.allBugs || []).filter(function (b) {
         var st = String(b.status || '').toLowerCase();
@@ -562,13 +566,17 @@ function renderNoPrioKpi() {
         return !String(b.severity || '').trim();
     });
     Dashboard.noPrioCount = openNoPrio.length;
-    animateNumber('kpi-noprio', openNoPrio.length);
     var card = document.getElementById('kpi-noprio-card');
     if (card) {
+        // 0 条 → 不展示；>0 条（待补优先级名单）→ 显示并标红
+        card.style.display = openNoPrio.length > 0 ? '' : 'none';
         card.classList.toggle('kpi-alert', openNoPrio.length > 0);
-        card.title = openNoPrio.length
-            ? ('未关闭 Bug 中有 ' + openNoPrio.length + ' 条没设 JIRA 优先级（这些单不参与 SLA 心跳提醒）· 点击筛选明细表')
-            : '未关闭 Bug 全部已设置优先级 · 点击查看';
+    }
+    if (openNoPrio.length > 0) {
+        animateNumber('kpi-noprio', openNoPrio.length);
+        if (card) {
+            card.title = '未关闭 Bug 中有 ' + openNoPrio.length + ' 条没设 JIRA 优先级（这些单不参与 SLA 心跳提醒）· 点击筛选明细表';
+        }
     }
 }
 
@@ -2694,7 +2702,7 @@ function slaProjectKey() {
     var el = document.getElementById('project-select');
     var v = el ? String(el.value || '') : '';
     if (!v && Dashboard.selectedProjects && Dashboard.selectedProjects.length) v = Dashboard.selectedProjects[0];
-    return v || 'BR288Y';
+    return v || '';
 }
 
 function openSlaReminder() {
@@ -3136,11 +3144,13 @@ function csvCell(val) {
     return '"' + s.replace(/"/g, '""').replace(/\r\n|\r|\n/g, ' ') + '"';
 }
 
-function buildBugExportCsv(bugs, results) {
-    var lines = [['Index', 'JIRA ID', 'Description', 'Priority', 'Age(days)', 'Silent(days)', 'Component', 'Assignee', 'Debug Progress'].map(csvCell).join(',')];
-    bugs.forEach(function(bug, i) {
-        var row = _exportRow(bug, (results || {})[bug.bugId]);
-        lines.push([i + 1, row.key, row.description, row.priority, row.age, row.silent, row.component, row.assignee, row.progress].map(csvCell).join(','));
+function buildBugExportCsv(rows, columns) {
+    columns = (columns && columns.length) ? columns : EXPORT_COLS_FULL;
+    var lines = [columns.map(function(c) { return csvCell(c.label); }).join(',')];
+    (rows || []).forEach(function(r, i) {
+        lines.push(columns.map(function(c) {
+            return csvCell(c.key === 'index' ? (i + 1) : r[c.key]);
+        }).join(','));
     });
     // UTF-8 BOM: Excel 直接双击打开不乱码
     return '\ufeff' + lines.join('\r\n') + '\r\n';
@@ -3155,7 +3165,45 @@ var EXPORT_GROUPS = [
     { severity: 'lowest',  name: 'Lowest',  label: '▫️ Lowest' },
     { severity: '',        name: '未设置优先级', label: '❔ 未设置' }
 ];
-var _exportState = null;   // { groups: [{name,label,bugs,rows}], stats }
+var _exportState = null;   // { mode:'full'|'open', columns, groups: [{name,label,bugs,rows}], stats }
+
+// ---- 列定义（2026-12-11 起预览表头按模式动态渲染，不再写死在 HTML 里）----
+// full = 原「按优先级 Tab 的全量明细」；open = 未关闭 Highest/High 列表
+var EXPORT_COLS_FULL = [
+    { key: 'index', label: 'Index', align: 'right', width: '52px' },
+    { key: 'key', label: 'JIRA ID', width: '130px', isKey: true },
+    { key: 'description', label: 'Description' },
+    { key: 'priority', label: 'Priority', width: '90px' },
+    { key: 'status', label: '状态', width: '80px', title: 'JIRA 当前状态（Opened / Triaged / 开发中 / Implemented / Closed 等）' },
+    { key: 'risk', label: 'Risk to silicon', width: '120px', title: '由 LLM 直接评估对硅（GPU 芯片本体）的风险等级：High = 确凿证据/高度怀疑是 silicon bug 且只能靠 respin 解决；Medium = 可通过调参数/软件规避缓解，或只是个别芯片现象；Low = 根因在芯片之外' },
+    { key: 'age', label: 'Age(days)', align: 'right', width: '76px', title: '年龄(天) = 从报单日到今天' },
+    { key: 'silent', label: 'Silent(days)', align: 'right', width: '84px', title: '静默(天) = 距 JIRA 最后一次更新（评论/状态/字段任一改动都算）' },
+    { key: 'component', label: 'Component', width: '120px' },
+    { key: 'assignee', label: 'Assignee', width: '170px' },
+    { key: 'progress', label: 'Debug Progress', minWidth: '360px', wrap: true }
+];
+var EXPORT_COLS_OPEN = [
+    { key: 'key', label: 'Key', width: '130px', isKey: true },
+    { key: 'title', label: '标题' },
+    { key: 'status', label: '状态', width: '110px', title: 'JIRA 当前状态（未关闭：不含 Done / Closed / Rejected）' },
+    { key: 'severity', label: '严重性', width: '90px', title: 'Bug Severity（JIRA 自定义字段）；未填时回退 JIRA Priority' },
+    { key: 'owner', label: '负责人', width: '180px' },
+    { key: 'domain', label: 'Domain', width: '120px', title: 'JIRA Component（无组件显示 TBD）' },
+    { key: 'risk', label: 'Risk to silicon', width: '130px', title: 'LLM 对硅（GPU 芯片本体）的风险等级：高 = 只能 respin 解决；中 = 可软件/参数规避或个别芯片现象；低 = 根因在芯片之外' }
+];
+var RISK_ZH = { HIGH: '高', MEDIUM: '中', LOW: '低' };
+
+function renderExportThead() {
+    var tr = document.getElementById('export-thead-row');
+    if (!tr || !_exportState) return;
+    tr.innerHTML = _exportState.columns.map(function(c) {
+        var st = 'padding:8px 6px; border-bottom:1px solid #e0e0e0; text-align:' + (c.align || 'left') + ';';
+        if (c.width) st += ' width:' + c.width + ';';
+        if (c.minWidth) st += ' min-width:' + c.minWidth + ';';
+        var titleAttr = c.title ? ' title="' + escapeHtml(c.title) + '"' : '';
+        return '<th style="' + st + '"' + titleAttr + '>' + escapeHtml(c.label) + '</th>';
+    }).join('');
+}
 
 // Debug progress 文案与旧 CSV 口径一致
 function _exportProgressText(r) {
@@ -3164,6 +3212,14 @@ function _exportProgressText(r) {
     if (r.noComments) return '（JIRA 无评论）';
     if (!r.summary) return '（无归纳结果，请到 JIRA 查看评论）';
     return (r.lastCommentDate ? '[' + r.lastCommentDate + '] ' : '') + r.summary;
+}
+
+var SILICON_RISK_LABEL = { HIGH: 'High', MEDIUM: 'Medium', LOW: 'Low' };
+
+/** Risk to silicon 列文案：只给等级 High/Medium/Low（按用户要求不带依据）；未判定显示未知。 */
+function _exportRiskText(r) {
+    r = r || {};
+    return SILICON_RISK_LABEL[String(r.siliconRisk || '').toUpperCase()] || '未知';
 }
 
 function _exportRow(bug, r) {
@@ -3178,6 +3234,8 @@ function _exportRow(bug, r) {
         jiraUrl: bug.jiraUrl || '',
         description: bug.summary || bug.description || '',
         priority: jiraPriorityLabel(bug),
+        status: bug.jiraStatus || bug.status || '',
+        risk: _exportRiskText(r),
         age: (age === null || age === undefined) ? '' : age,
         silent: (silent === null || silent === undefined) ? '' : silent,
         component: (bug.components && bug.components.length ? bug.components.join(', ') : 'TBD'),
@@ -3284,7 +3342,7 @@ async function exportBugDetails() {
         groups.forEach(function(g) {
             g.rows = g.bugs.map(function(b) { return _exportRow(b, results[b.bugId]); });
         });
-        _exportState = { groups: groups, stats: data.stats || {}, results: results };
+        _exportState = { mode: 'full', columns: EXPORT_COLS_FULL, groups: groups, stats: data.stats || {}, results: results };
         showExportModal();
 
         var st = data.stats || {};
@@ -3303,6 +3361,10 @@ async function exportBugDetails() {
 function showExportModal() {
     var modal = document.getElementById('export-modal');
     if (!modal || !_exportState) return;
+    var isOpen = _exportState.mode === 'open';
+    var titleEl = document.querySelector('#export-modal h3');
+    if (titleEl) titleEl.textContent = isOpen ? '📋 未关闭 Highest/High Bug 导出' : '📥 Bug 明细导出';
+    renderExportThead();
     var tabsEl = document.getElementById('export-tabs');
     var html = '';
     _exportState.groups.forEach(function(g, i) {
@@ -3312,10 +3374,13 @@ function showExportModal() {
     });
     tabsEl.innerHTML = html;
     var totalN = _exportState.groups.reduce(function(s, g) { return s + g.bugs.length; }, 0);
-    document.getElementById('export-summary').textContent =
-        'JIRA Bug 明细 · 共 ' + totalN + ' 条 · ' + _exportState.groups.map(function(g) {
-            return g.name + ' ' + g.bugs.length;
-        }).join(' / ') + '（每个优先级一个 Sheet）';
+    document.getElementById('export-summary').textContent = isOpen
+        ? ('未关闭 Highest/High · 共 ' + totalN + ' 条 · ' + _exportState.groups.map(function(g) {
+            return g.name + ' ' + g.bugs.length; }).join(' / ') + '（每个优先级一个 Sheet）')
+        : ('JIRA Bug 明细 · 共 ' + totalN + ' 条 · ' + _exportState.groups.map(function(g) {
+            return g.name + ' ' + g.bugs.length; }).join(' / ') + '（每个优先级一个 Sheet）');
+    var xb = document.getElementById('export-xlsx-btn');
+    if (xb) xb.textContent = isOpen ? '📥 导出 Excel（Highest/High 两个 Sheet）' : '📥 导出 Excel（按优先级 Tab）';
     modal.style.display = 'flex';
     switchExportTab(0);
 }
@@ -3326,36 +3391,43 @@ function switchExportTab(idx) {
     var tabs = document.querySelectorAll('#export-tabs .export-tab');
     [].forEach.call(tabs, function(t, i) { t.classList.toggle('active', i === idx); });
     var g = _exportState.groups[idx];
+    var cols = _exportState.columns || EXPORT_COLS_FULL;
     var tb = document.getElementById('export-tbody');
     if (!tb) return;
     if (!g.rows.length) {
-        tb.innerHTML = '<tr><td colspan="9" style="text-align:center;color:#8b93a7;padding:18px;">该优先级下暂无 Bug</td></tr>';
+        tb.innerHTML = '<tr><td colspan="' + cols.length + '" style="text-align:center;color:#8b93a7;padding:18px;">该优先级下暂无 Bug</td></tr>';
     } else {
         tb.innerHTML = g.rows.map(function(r, i) {
             // jira-dashboard.html 是独立页（不加载 globals.js，没有全局 App），
             // 所以优先用 bug 自带的 jiraUrl，其次才是 App.jiraBaseUrl，两者都没有就渲染纯文本，绝不能让 App 抛 ReferenceError
             var base = (typeof App !== 'undefined' && App && App.jiraBaseUrl) ? App.jiraBaseUrl : '';
             var href = r.jiraUrl || (base ? base + r.key : '');
-            var keyCell = href
-                ? '<a href="' + escapeHtml(href) + '" target="_blank" style="color:#4da3ff;">' + escapeHtml(r.key) + '</a>'
-                : escapeHtml(r.key);
-            return '<tr>'
-                + '<td style="text-align:right;color:#8b93a7;">' + (i + 1) + '</td>'
-                + '<td>' + keyCell + '</td>'
-                + '<td>' + escapeHtml(r.description) + '</td>'
-                + '<td>' + escapeHtml(r.priority) + '</td>'
-                + '<td style="text-align:right;font-variant-numeric:tabular-nums;">' + escapeHtml(r.age) + '</td>'
-                + '<td style="text-align:right;font-variant-numeric:tabular-nums;">' + escapeHtml(r.silent) + '</td>'
-                + '<td>' + escapeHtml(r.component) + '</td>'
-                + '<td>' + escapeHtml(r.assignee) + '</td>'
-                + '<td style="white-space:pre-wrap;">' + escapeHtml(r.progress) + '</td>'
-                + '</tr>';
+            var cells = cols.map(function(c) {
+                var st = 'padding:7px 6px;vertical-align:top;';
+                if (c.align) st += 'text-align:' + c.align + ';';
+                if (c.align === 'right') st += 'font-variant-numeric:tabular-nums;';
+                if (c.wrap) st += 'white-space:pre-wrap;';
+                if (c.key === 'index') return '<td style="' + st + 'color:#8b93a7;">' + (i + 1) + '</td>';
+                if (c.isKey) {
+                    var cell = href
+                        ? '<a href="' + escapeHtml(href) + '" target="_blank" style="color:#4da3ff;">' + escapeHtml(r.key) + '</a>'
+                        : escapeHtml(r.key);
+                    return '<td style="' + st + '">' + cell + '</td>';
+                }
+                return '<td style="' + st + '">' + escapeHtml(r[c.key]) + '</td>';
+            }).join('');
+            return '<tr>' + cells + '</tr>';
         }).join('');
     }
-    var st = _exportState.stats || {};
-    document.getElementById('export-modal-status').textContent =
-        'Debug Progress 由 LLM 依据 JIRA 评论/日志/截图归纳（新归纳 ' + (st.summarized || 0)
-        + ' · 缓存 ' + (st.cached || 0) + ' · 无评论 ' + (st.noComments || 0) + ' · 失败 ' + (st.failed || 0) + '）';
+    var st2 = _exportState.stats || {};
+    var stEl = document.getElementById('export-modal-status');
+    if (stEl) {
+        stEl.textContent = (_exportState.mode === 'open')
+            ? ('Risk to silicon 由 LLM 依据 JIRA 评论/日志/截图判定（本次 新判定 ' + (st2.summarized || 0)
+                + ' · 缓存 ' + (st2.cached || 0) + ' · 无评论 ' + (st2.noComments || 0) + ' · 失败 ' + (st2.failed || 0) + '）')
+            : ('Debug Progress 由 LLM 依据 JIRA 评论/日志/截图归纳（新归纳 ' + (st2.summarized || 0)
+                + ' · 缓存 ' + (st2.cached || 0) + ' · 无评论 ' + (st2.noComments || 0) + ' · 失败 ' + (st2.failed || 0) + '）');
+    }
 }
 
 function closeExportModal() {
@@ -3367,14 +3439,17 @@ function closeExportModal() {
 async function downloadExportXlsx() {
     if (!_exportState) return;
     var btn = document.getElementById('export-xlsx-btn');
+    var isOpen = _exportState.mode === 'open';
+    var idleLabel = isOpen ? '📥 导出 Excel（Highest/High 两个 Sheet）' : '📥 导出 Excel（按优先级 Tab）';
     if (btn) { btn.disabled = true; btn.textContent = '⏳ 生成中…'; }
     try {
         var payload = {
             groups: _exportState.groups.map(function(g) { return { name: g.name, rows: g.rows }; }),
-            filename: 'JIRA-Bug明细-' + _exportState.groups.reduce(function(s, g) { return s + g.bugs.length; }, 0)
+            filename: (isOpen ? 'JIRA-未关闭Highest-High-' : 'JIRA-Bug明细-')
+                + _exportState.groups.reduce(function(s, g) { return s + g.bugs.length; }, 0)
                 + '条-' + _tsLabel() + '.xlsx'
         };
-        var resp = await fetch('/api/data/bug-details-export', {
+        var resp = await fetch(isOpen ? '/api/data/open-high-bugs-export' : '/api/data/bug-details-export', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             credentials: 'same-origin',
@@ -3401,7 +3476,7 @@ async function downloadExportXlsx() {
     } catch (e) {
         document.getElementById('export-modal-status').textContent = '❌ 导出失败: ' + e.message;
     } finally {
-        if (btn) { btn.disabled = false; btn.textContent = '📥 导出 Excel（按优先级 Tab）'; }
+        if (btn) { btn.disabled = false; btn.textContent = idleLabel; }
     }
 }
 
@@ -3409,9 +3484,112 @@ async function downloadExportXlsx() {
 function downloadExportTabCsv() {
     if (!_exportState) return;
     var g = _exportState.groups[_exportState.active || 0];
-    var csv = buildBugExportCsv(g.bugs, _exportState.results || {});
+    var csv = buildBugExportCsv(g.rows || [], _exportState.columns || EXPORT_COLS_FULL);
     downloadCsv('JIRA-Bug-' + g.name + '-' + _tsLabel() + '.csv', csv);
     document.getElementById('export-modal-status').textContent = '✅ 已导出当前 Tab（' + g.name + '，' + g.bugs.length + ' 条）CSV';
+}
+
+// ============ 未关闭 Highest/High Bug 导出（2026-12-11） ============
+// 列：Key / 标题 / 状态 / 严重性 / 负责人 / Domain / Risk to silicon(高/中/低)
+// 数据源：后端直查 JIRA（priority in (Highest,High) AND status not in Done/Closed/Rejected），
+// Risk to silicon 复用 /api/data/bug-debug-progress/batch 的 LLM 判定（与「导出Bug明细」同一套口径与缓存）
+async function exportOpenHighBugs() {
+    var projs = (Dashboard.selectedProjects || []).slice();
+    // 单选下拉时 selectedProjects 可能为空（多选模式才维护），回退到下拉当前值
+    if (!projs.length) {
+        var selEl = document.getElementById('project-select');
+        if (selEl && selEl.value && selEl.value !== '__EMPTY__') projs = [selEl.value];
+    }
+    if (!projs.length) {
+        alert('请先在项目下拉里选择一个项目，再导出未关闭 Highest/High。');
+        return;
+    }
+    var project = projs[0];
+    var btn = document.getElementById('export-open-btn');
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ 判定 Risk…'; }
+    var t0 = Date.now();
+    var timer = setInterval(function() {
+        setExportStatus('正在判定 Risk to silicon（LLM）… 已等待 ' + Math.floor((Date.now() - t0) / 1000) + 's', '#333333');
+    }, 1000);
+    try {
+        setExportStatus('正在从 JIRA 抓取 ' + project + ' 未关闭 Highest/High…', '#333333');
+        var resp = await fetch('/api/data/open-high-bugs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            cache: 'no-store',
+            body: JSON.stringify({ project: project })
+        });
+        var data = null;
+        try { data = await resp.json(); } catch (e) { data = null; }
+        if (!resp.ok || !data || !data.success) {
+            if (resp.status === 401) { handleAuthExpired(); }
+            throw new Error((data && data.error) || ('HTTP ' + resp.status));
+        }
+        var rows = (data.rows || []).map(function(r) {
+            return {
+                key: r.key, title: r.title, status: r.status, severity: r.severity,
+                owner: r.owner, domain: r.domain, priority: r.priority,
+                jiraUrl: r.jiraUrl, risk: '未知'
+            };
+        });
+        if (!rows.length) {
+            clearInterval(timer);
+            setExportStatus('✅ ' + project + ' 当前没有未关闭的 Highest/High Bug', '#27ae60');
+            return;
+        }
+        // ---- Risk to silicon：复用导出明细的 batch 接口（评论未变走缓存）----
+        var CHUNK = window.EXPORT_BATCH_CHUNK || 40;
+        var results = {};
+        var stats = { total: 0, summarized: 0, cached: 0, noComments: 0, failed: 0 };
+        for (var start = 0; start < rows.length; start += CHUNK) {
+            var slice = rows.slice(start, start + CHUNK);
+            var r2 = await fetch('/api/data/bug-debug-progress/batch', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'same-origin',
+                body: JSON.stringify({ items: slice.map(function(b) { return { key: b.key, summary: b.title }; }) })
+            });
+            var part = null;
+            try { part = await r2.json(); } catch (e) { part = null; }
+            if (!r2.ok || !part || !part.success) throw new Error((part && part.error) || ('HTTP ' + r2.status));
+            Object.keys(part.results || {}).forEach(function(k) { results[k] = part.results[k]; });
+            var ps = part.stats || {};
+            stats.summarized += ps.summarized || 0;
+            stats.cached += ps.cached || 0;
+            stats.noComments += ps.noComments || 0;
+            stats.failed += ps.failed || 0;
+            stats.total += slice.length;
+        }
+        clearInterval(timer);
+        rows.forEach(function(r) {
+            var lv = String((results[r.key] || {}).siliconRisk || '').toUpperCase();
+            r.risk = RISK_ZH[lv] || '未知';
+        });
+        var GROUPS = [
+            { pri: 'Highest', name: 'Highest', label: '🔥 Highest' },
+            { pri: 'High', name: 'High', label: '⚡ High' }
+        ];
+        var groups = GROUPS.map(function(g) {
+            var sel = rows.filter(function(r) { return String(r.priority).toLowerCase() === g.pri.toLowerCase(); });
+            sel.sort(function(a, b) {
+                var na = parseInt(String(a.key).split('-').pop(), 10) || 0;
+                var nb = parseInt(String(b.key).split('-').pop(), 10) || 0;
+                return nb - na;
+            });
+            return { name: g.name, label: g.label, bugs: sel, rows: sel };
+        }).filter(function(g) { return g.bugs.length > 0; });
+        _exportState = { mode: 'open', columns: EXPORT_COLS_OPEN, groups: groups, stats: stats, results: results };
+        showExportModal();
+        setExportStatus('✅ 未关闭 Highest/High：' + groups.map(function(g) { return g.name + ' ' + g.bugs.length; }).join(' / ')
+            + '（共 ' + rows.length + ' 条；Risk 新判定 ' + stats.summarized + ' / 缓存 ' + stats.cached
+            + ' / 失败 ' + stats.failed + '）', '#27ae60');
+    } catch (err) {
+        clearInterval(timer);
+        setExportStatus('❌ 导出失败: ' + err.message, '#e74c3c');
+    } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '📋 导出未关闭 Highest/High'; }
+    }
 }
 
 function _tsLabel() {
@@ -4345,4 +4523,176 @@ function escapeRegex(str) {
 function closeDiagModal() {
     var modal = document.getElementById('diag-modal');
     if (modal) modal.style.display = 'none';
+}
+
+// ================= Triage 待确认（Step 1：只读建议，不写 JIRA） =================
+var TriageState = { project: '', data: null };
+
+function triageProjectKey() {
+    if (Dashboard.selectedProjects && Dashboard.selectedProjects.length > 0) return '';
+    var sel = document.getElementById('project-select');
+    return (sel && sel.value) ? sel.value : '';
+}
+
+function triageEsc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+        return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
+    });
+}
+
+async function triageLoad() {
+    var pk = triageProjectKey();
+    var panel = document.getElementById('triage-panel');
+    if (!panel) return;
+    if (!pk) { panel.style.display = 'none'; return; }
+    panel.style.display = 'block';
+    var note = document.getElementById('triage-scope-note');
+    try {
+        var resp = await fetch('/api/data/triage?project=' + encodeURIComponent(pk), { credentials: 'same-origin', cache: 'no-store' });
+        if (resp.status === 401) { if (typeof handleAuthExpired === 'function') handleAuthExpired(); return; }
+        var j = await resp.json();
+        if (!j || !j.success) { if (note) note.textContent = '（加载失败：' + ((j && j.error) || '未知错误') + '）'; return; }
+        TriageState.data = j;
+        TriageState.project = pk;
+        triageRender(j);
+    } catch (e) {
+        if (note) note.textContent = '（加载失败：' + e.message + '）';
+    }
+}
+
+async function triageReload() {
+    var pk = triageProjectKey();
+    if (!pk) { if (typeof slaToast === 'function') slaToast('请先在顶部选择单个 JIRA 项目', true); return; }
+    var note = document.getElementById('triage-scope-note');
+    if (note) note.textContent = '（正在从 JIRA 重新计算…）';
+    try {
+        var resp = await fetch('/api/data/triage/run', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            cache: 'no-store',
+            body: JSON.stringify({ project: pk })
+        });
+        if (resp.status === 401) { if (typeof handleAuthExpired === 'function') handleAuthExpired(); return; }
+        var j = await resp.json();
+        if (!j || !j.success) { if (note) note.textContent = '（计算失败：' + ((j && j.error) || '未知错误') + '）'; return; }
+        TriageState.data = j;
+        TriageState.project = pk;
+        triageRender(j);
+        if (typeof slaToast === 'function') slaToast('Triage 建议已重新计算（只读，未写 JIRA）');
+    } catch (e) {
+        if (note) note.textContent = '（计算失败：' + e.message + '）';
+    }
+}
+
+function triageRender(j) {
+    var note = document.getElementById('triage-scope-note');
+    var chips = document.getElementById('triage-chips');
+    var body = document.getElementById('triage-body');
+    var empty = document.getElementById('triage-empty');
+    if (!body) return;
+    var s = j.stats || {};
+    var byRule = s.byRule || {};
+    if (note) {
+        var t = new Date(j.generatedAt);
+        note.textContent = '（只读建议 · 不写 JIRA · 生成于 ' + (isNaN(t) ? j.generatedAt : t.toLocaleString('zh-CN')) +
+            ' · 该 JIRA 项目 Bug ' + (s.bugsTotal || 0) + ' 条 / 未关闭 ' + (s.bugsOpen || 0) + ' 条 · 规则 v' + (j.rulesVersion || 1) + '）';
+    }
+    if (chips) {
+        chips.innerHTML =
+            '<div class="sla-chip"><b>' + (s.suggestions || 0) + '</b><span>待确认建议</span></div>' +
+            '<div class="sla-chip sla-chip-warn"><b>' + ((byRule.intakeIncomplete || 0) + (byRule.intakeComplete || 0)) + '</b><span>新 Bug 待 triage（Open）</span></div>' +
+            '<div class="sla-chip sla-chip-warn"><b>' + (byRule.unassigned || 0) + '</b><span>补 assignee</span></div>' +
+            '<div class="sla-chip sla-chip-red"><b>' + ((byRule.silenceNudge || 0) + (byRule.fixOverdue || 0)) + '</b><span>催办 / 超期 comment</span></div>' +
+            '<div class="sla-chip"><b>' + ((byRule.missingComponent || 0) + (byRule.missingPriority || 0)) + '</b><span>信息待补</span></div>' +
+            '<div class="sla-chip"><b>' + ((byRule.labelClose || 0) + (byRule.resolvedVerify || 0)) + '</b><span>关闭 / 验证建议</span></div>';
+    }
+    var list = j.suggestions || [];
+    if (!list.length) {
+        body.innerHTML = '';
+        if (empty) empty.style.display = 'block';
+        return;
+    }
+    if (empty) empty.style.display = 'none';
+    var ACT_STYLE = { setAssignee: '#0b6bcb', comment: '#1e7d46', needInfo: '#b7791f', setStatus: '#c0392b', intakeTriage: '#7c3aed', setComponent: '#0b6bcb' };
+    var canExec = (typeof Dashboard !== 'undefined' && Dashboard && Dashboard.userRole === 'admin');
+    body.innerHTML = list.map(function (r, idx) {
+        var href = r.jiraUrl || ((typeof jiraHref === 'function') ? jiraHref({ bugId: r.key }) : '#');
+        var actColor = ACT_STYLE[r.action] || '#555555';
+        var confTxt = r.confidence === 'high' ? '高' : (r.confidence === 'medium' ? '中' : '低');
+        var pl = r.payload || {};
+        var actTip = '建议动作: ' + (r.actionLabel || '') + '（' + (r.action || '') + '）\n' + (r.title || '') + '\n依据: ' + (r.reason || '');
+        if (pl.component) actTip += '\ncomponent: ' + pl.component;
+        if (pl.assignee) actTip += '\nassignee: ' + (pl.assignee.displayName || '') + (pl.assignee.name ? ' (' + pl.assignee.name + ')' : '');
+        if (pl.missing && pl.missing.length) actTip += '\n待补: ' + pl.missing.join('、');
+        if (pl.transitionTo) actTip += '\n流转: → ' + pl.transitionTo;
+        if (pl.candidateStatuses) actTip += '\n候选状态: ' + pl.candidateStatuses.join(' / ');
+        if (r.comment) actTip += '\ncomment: ' + r.comment;
+        var execCell;
+        if (!canExec) {
+            execCell = '<span style="color:#999999;font-size:11px;" title="仅管理员可执行（会写 JIRA）">需管理员</span>';
+        } else {
+            execCell = '<button class="sla-copy-btn" type="button" onclick="triageApply(' + idx + ')" title="按建议动作写入 JIRA：' + triageEsc(r.actionLabel || '') + '">▶ 执行</button>';
+        }
+        return '<tr>' +
+            '<td><a href="' + href + '" target="_blank" rel="noopener">' + triageEsc(r.key) + '</a></td>' +
+            '<td title="' + triageEsc(r.summary) + '">' + triageEsc(r.summary) + '</td>' +
+            '<td>' + triageEsc(r.priority || '—') + '</td>' +
+            '<td>' + triageEsc(r.assignee || '（未分配）') + '</td>' +
+            '<td style="color:' + actColor + ';font-weight:600;cursor:help;" title="' + triageEsc(actTip) + '">' + triageEsc(r.actionLabel) + '</td>' +
+            '<td title="' + triageEsc(r.reason) + '">' + triageEsc(r.title) +
+                '<div style="color:#888888;font-size:11px;">' + triageEsc(r.reason) + '</div></td>' +
+            '<td style="text-align:center;">' + confTxt + '</td>' +
+            '<td style="text-align:center;">' + execCell + '</td>' +
+            '</tr>';
+    }).join('');
+}
+
+var TriageBusy = false;
+async function triageApply(idx) {
+    if (TriageBusy) return;
+    var list = (TriageState.data && TriageState.data.suggestions) || [];
+    var r = list[idx];
+    if (!r) return;
+    var detail = r.actionLabel + '\n' + r.title + '\n' + r.reason;
+    if (r.comment) detail += '\n\ncomment:\n' + r.comment;
+    if (!window.confirm('确认在 JIRA 执行该建议？\n\n' + r.key + '\n' + detail)) return;
+    TriageBusy = true;
+    try {
+        var resp = await fetch('/api/data/triage/apply', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            cache: 'no-store',
+            body: JSON.stringify({ project: TriageState.project, id: r.id })
+        });
+        if (resp.status === 401) { if (typeof handleAuthExpired === 'function') handleAuthExpired(); return; }
+        var j = await resp.json();
+        if (!j || !j.ok) {
+            if (typeof slaToast === 'function') slaToast('执行失败：' + ((j && j.error) || ('HTTP ' + resp.status)), true);
+            return;
+        }
+        var stepTxt = (j.steps || []).map(function (s) {
+            if (s.op === 'addComment') return '加 comment';
+            if (s.op === 'setAssignee') return 'assignee→' + (s.displayName || s.name || '');
+            if (s.op === 'setFields') return 'component→' + s.component + ' / assignee→' + s.assignee;
+            if (s.op === 'setComponent') return 'component→' + s.component + (s.assignee ? ' / assignee→' + s.assignee : '');
+            if (s.op === 'transition') return '转 ' + s.to;
+            return s.op;
+        }).join('、');
+        if (typeof slaToast === 'function') slaToast('已执行 ' + r.key + '：' + r.actionLabel + (stepTxt ? '（' + stepTxt + '）' : ''));
+        await triageLoad();
+    } catch (e) {
+        if (typeof slaToast === 'function') slaToast('执行失败：' + e.message, true);
+    } finally {
+        TriageBusy = false;
+    }
+}
+
+function triageCopyIdx(i) {
+    var list = (TriageState.data && TriageState.data.suggestions) || [];
+    var r = list[i];
+    if (!r) return;
+    var txt = r.comment || (r.actionLabel + '：' + r.title + '\n依据：' + r.reason + '\nJIRA: ' + r.key);
+    if (typeof slaCopyText === 'function') slaCopyText(txt);
 }

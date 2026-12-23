@@ -89,6 +89,7 @@ var App = {
         'high': 'priority-high-cell', 'medium': 'priority-medium-cell', 'low': 'priority-low-cell'
     },
     jiraBaseUrl: '', // 运行时经 /api/config 注入(env JIRA_BASE_URL), 公开仓库不含内网地址
+    phase1Projects: [], // 运行时经 /api/config 注入(env PHASE1_PROJECTS): 这些项目准出横幅显示 phase1, 其余 stage1
 
     // Get default data structure
     getDefaultData: function() {

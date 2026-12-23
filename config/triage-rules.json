@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "enabled": true,
   "dryRun": true,
   "comment": "Step 1 只读建议：只生成 triage 建议 JSON，不写 JIRA。规则开关/阈值都在这里改，无需改代码。",
@@ -14,6 +14,7 @@
   "rules": {
     "intakeIncomplete": true,
     "intakeComplete": true,
+    "intakeWaiting": true,
     "inferComponent": true,
     "unassigned": true,
     "missingComponent": true,

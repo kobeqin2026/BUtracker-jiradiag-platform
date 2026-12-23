@@ -430,6 +430,7 @@ JIRA Bug Dashboard（`/jira-dashboard.html`）里的 **🤖 Triage 待确认** �
 | 规则 | 触发 | 建议动作 |
 |------|------|----------|
 | `intakeIncomplete` | 状态 ∈ `intakeStatuses`（Opened/Open）且描述不完整：缺「环境信息」或「复现步骤」关键词，或描述短于 `minDescriptionLength` | assignee 退回 **reporter** + comment 告诉 reporter 要补哪些信息（环境：板卡/芯片 ASID、FW/驱动版本、OS、测试配置；复现步骤：操作序列、期望 vs 实际、日志/截图） |
+| `intakeWaiting` | 状态 ∈ Opened/Open + 描述不完整 + assignee 已经是 reporter（已退回、等待补充） | 保留在待确认列表里：建议给 reporter 发 comment 催补描述；描述补全后由 `intakeComplete` 自动分派并流转 Triaged |
 | `intakeComplete` | 状态 ∈ Opened/Open 且描述完整 | **LLM** 按标题+描述判 component 与 assignee（候选 component = 项目全部 component ∪ domains；候选 assignee = domains[].owner + 该 component 历史 top3 assignee）→ 建议「补 component/assignee → 流转 Triaged」 |
 | `missingComponent` | 未关闭 + component 为空（非 Opened：Opened 已走上面两条） | 拉该单详情（description + 最近评论 + 文本类 log 附件片段）喂 **LLM** 判 component：评论里出现「KMD fix / 某模块 MR」这类线索时能正确归域（如评论给 `br_kmd` MR → component=KMD、assignee=KMD 域负责人）；置信度 low 时退回「信息待补」并保留低置信猜测 |
 | `silenceNudge` / `fixOverdue` | 静默天数超过心跳阈值 / 已开天数超过修复 SLA（`sla-paused` 的跳过） | comment 催进展 / 要 ETA（文本带 `[auto-triage]` 幂等标记，@assignee） |
@@ -449,7 +450,7 @@ JIRA Bug Dashboard（`/jira-dashboard.html`）里的 **🤖 Triage 待确认** �
   - `comment` / `needInfo` → `POST /issue/{key}/comment` 加评论
   - `setStatus` → 按候选状态找可用流转并执行
 - 执行成功后该条从已存建议里移除并回写统计（`data/triage/<project>.json`），同时追加审计 `data/triage/apply-audit.json`（时间 / 操作人 / Key / rule / action / steps）。
-- 幂等处理：`intakeIncomplete` 在 assignee 已是 reporter 时不再出建议；comment 类动作刷新 `updated` 后静默/修复阈值自然复位。
+- 幂等处理：`intakeIncomplete` 在 assignee 已是 reporter 时不再重复出「退回」建议，改出 `intakeWaiting`「等待 reporter 补描述（催补充）」让该单继续留在待确认列表；comment 类动作刷新 `updated` 后静默/修复阈值自然复位。
 
 ### 每天自动跑
 
@@ -469,6 +470,7 @@ JIRA Bug Dashboard（`/jira-dashboard.html`）里的 **🤖 Triage 待确认** �
 - 前端：面板新增「新 Bug 待 triage（Open）」chip、`jiraUrl` 直达链接、执行 confirm + toast 步骤回显
 - 运行时配置统一走 env 注入（`SLA_MAIL_TAG` / `SLA_MAIL_SIGN` / `SLA_OVERVIEW_OWNER` / `PHASE1_PROJECTS` / `TRIAGE_PROJECTS`）+ `/api/config` 下发，公开仓库不写死内部项目名与地址
 - 版本 6.4.0 → **6.5.0**
+- 追加：已退回 reporter 但描述仍不完整的 Opened 单不再消失 —— 以 `intakeWaiting`「等待 reporter 补描述（催补充）」继续留在待确认列表（执行 = 给 reporter 发 comment 催补；补全后自动转 `intakeComplete`）
 
 ### v6.4.0 (2026-11-23)
 **SLA 提醒体系定稿：每周提醒邮件（阈值表 + 静默超期 / 预期修复超期两张清单）+ `sla-paused` 全免追踪 + ① 首次响应下线**

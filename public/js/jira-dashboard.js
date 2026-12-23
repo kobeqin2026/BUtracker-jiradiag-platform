@@ -4601,7 +4601,7 @@ function triageRender(j) {
     if (chips) {
         chips.innerHTML =
             '<div class="sla-chip"><b>' + (s.suggestions || 0) + '</b><span>待确认建议</span></div>' +
-            '<div class="sla-chip sla-chip-warn"><b>' + ((byRule.intakeIncomplete || 0) + (byRule.intakeComplete || 0)) + '</b><span>新 Bug 待 triage（Open）</span></div>' +
+            '<div class="sla-chip sla-chip-warn"><b>' + ((byRule.intakeIncomplete || 0) + (byRule.intakeComplete || 0) + (byRule.intakeWaiting || 0)) + '</b><span>新 Bug 待 triage（Open）</span></div>' +
             '<div class="sla-chip sla-chip-warn"><b>' + (byRule.unassigned || 0) + '</b><span>补 assignee</span></div>' +
             '<div class="sla-chip sla-chip-red"><b>' + ((byRule.silenceNudge || 0) + (byRule.fixOverdue || 0)) + '</b><span>催办 / 超期 comment</span></div>' +
             '<div class="sla-chip"><b>' + ((byRule.missingComponent || 0) + (byRule.missingPriority || 0)) + '</b><span>信息待补</span></div>' +

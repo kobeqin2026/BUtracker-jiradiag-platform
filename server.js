@@ -81,6 +81,7 @@ app.use('/api/data', require('./routes/jira'));
 app.use('/api/testcase', require('./routes/testcase'));
 app.use('/api/data', require('./routes/domain-source'));
 app.use('/api/data', require('./routes/uploads'));
+app.use('/api/data', require('./routes/triage'));
 app.use('/api/data/diagnose-bug', diagnoseLimiter);
 
 // 运行配置下发(env 注入; 公开仓库默认仅占位示例, 真实值在 ~/skills/.env)
@@ -88,7 +89,8 @@ app.get('/api/config', function(req, res) {
     var jiraCfg = require('./lib/jiraConfig');
     res.json({
         jiraBaseUrl: jiraCfg.baseUrl.replace(/\/+$/, '') + '/browse/',
-        dailyProject: process.env.DAILY_PROJECT || 'demo-daily'
+        dailyProject: process.env.DAILY_PROJECT || 'demo-daily',
+        phase1Projects: (process.env.PHASE1_PROJECTS || '').split(',').map(function (s) { return s.trim(); }).filter(Boolean)
     });
 });
 

@@ -573,6 +573,32 @@
             </div>
         </div>
 
+        <!-- Triage 待确认（Step 1：只读建议，不写 JIRA） -->
+        <div class="chart-card triage-panel" id="triage-panel" style="display:none;">
+            <div class="chart-header-row">
+                <h3>🤖 Triage 待确认 <span id="triage-scope-note" style="font-size:12px;font-weight:400;color:#777777;"></span>
+                    <button class="sla-copy-btn" type="button" onclick="triageReload()" title="从 JIRA 实时重算建议（只读，不写 JIRA）">🔄 重新计算</button>
+                </h3>
+            </div>
+            <div class="sla-chips" id="triage-chips"></div>
+            <div class="table-wrapper">
+                <table class="dashboard-bug-table sla-table" id="triage-table">
+                    <colgroup>
+                        <col style="width:9%"><col style="width:21%"><col style="width:6%"><col style="width:11%">
+                        <col style="width:10%"><col style="width:30%"><col style="width:6%"><col style="width:7%">
+                    </colgroup>
+                    <thead>
+                        <tr>
+                            <th>Key</th><th>标题</th><th>优先级</th><th>当前负责人</th>
+                            <th>建议动作</th><th>依据 / 建议文本</th><th class="sla-center-head">置信度</th><th class="sla-center-head">执行</th>
+                        </tr>
+                    </thead>
+                    <tbody id="triage-body"></tbody>
+                </table>
+            </div>
+            <div class="sla-empty" id="triage-empty" style="display:none;">当前没有待确认的 triage 建议</div>
+        </div>
+
         <div class="bug-table-section" id="bug-table-section" style="display:none;">
             <h3>Bug 明细列表</h3>
 
@@ -603,6 +629,7 @@
                 </select>
                 <label><input type="checkbox" id="show-closed" onchange="filterBugs()"> 显示已关闭</label>
                 <button id="export-btn" class="refresh-btn" onclick="exportBugDetails()" title="导出当前筛选结果（JIRA ID / 描述 / Priority / 年龄(天) / 静默(天) / Component / Assignee / LLM 归纳的最新 debug progress）">📥 导出Bug明细</button>
+                <button id="export-open-btn" class="refresh-btn" onclick="exportOpenHighBugs()" title="导出未关闭的 Highest/High Bug：Key / 标题 / 状态 / 严重性 / 负责人 / Domain / Risk to silicon（低/中/高），按 Highest、High 两个 Sheet">📋 导出未关闭 Highest/High</button>
                 <span id="export-status" class="bug-count"></span>
                 <span id="bug-count" class="bug-count"></span>
             </div>
@@ -719,17 +746,7 @@
             <div style="flex:1; overflow:auto; padding:0 18px 8px;">
                 <table style="width:100%; border-collapse:collapse; font-size:12.5px; color:#dfe4ee;">
                     <thead>
-                        <tr style="position:sticky; top:0; background:#f8f9fa;">
-                            <th style="text-align:right; padding:8px 6px; width:52px; border-bottom:1px solid #e0e0e0;">Index</th>
-                            <th style="text-align:left; padding:8px 6px; width:130px; border-bottom:1px solid #e0e0e0;">JIRA ID</th>
-                            <th style="text-align:left; padding:8px 6px; border-bottom:1px solid #e0e0e0;">Description</th>
-                            <th style="text-align:left; padding:8px 6px; width:90px; border-bottom:1px solid #e0e0e0;">Priority</th>
-                            <th style="text-align:right; padding:8px 6px; width:76px; border-bottom:1px solid #e0e0e0;" title="年龄(天) = 从报单日到今天">Age(days)</th>
-                            <th style="text-align:right; padding:8px 6px; width:84px; border-bottom:1px solid #e0e0e0;" title="静默(天) = 距 JIRA 最后一次更新（评论/状态/字段任一改动都算）">Silent(days)</th>
-                            <th style="text-align:left; padding:8px 6px; width:120px; border-bottom:1px solid #e0e0e0;">Component</th>
-                            <th style="text-align:left; padding:8px 6px; width:170px; border-bottom:1px solid #e0e0e0;">Assignee</th>
-                            <th style="text-align:left; padding:8px 6px; min-width:360px; border-bottom:1px solid #e0e0e0;">Debug Progress</th>
-                        </tr>
+                        <tr id="export-thead-row" style="position:sticky; top:0; background:#f8f9fa;"></tr>
                     </thead>
                     <tbody id="export-tbody"></tbody>
                 </table>
@@ -779,6 +796,6 @@
         </div>
     </div>
 
-    <script src="/js/jira-dashboard.js?v=116"></script>
+    <script src="/js/jira-dashboard.js?v=128"></script>
 </body>
 </html>

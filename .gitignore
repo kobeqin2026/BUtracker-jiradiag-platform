@@ -20,6 +20,7 @@ logs/
 # 运行时数据与编译产物 (本地保留, 不入库)
 data/jira-cache/
 data/mail-report/
+data/triage/
 __pycache__/
 *.pyc
 .env.bak-*

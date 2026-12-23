@@ -1,7 +1,7 @@
 # GPU Bring-up Daily Status Tracker
 
 ![GPU Issue Debug Expert](https://img.shields.io/badge/GPU%20Issue%20Debug%20Expert-blue)
-![Version](https://img.shields.io/badge/version-v6.4.0-blue)
+![Version](https://img.shields.io/badge/version-v6.5.0-blue)
 
 一个用于追踪GPU芯片Bring-up进度的Web应用，支持多项目切换、用户权限管理和实时协作。
 
@@ -30,6 +30,7 @@
 - **测试用例进度列 (Domain Overview)**: 从 JIRA 顶层 Test Plan 树实时聚合各 Domain 测试用例（通过/失败/执行中/未执行/豁免），进度条 + done/total 数字展示
 - **Domain 状态自动一致 (准出标准驱动)**: 全部 Pass 自动 Completed 并记录 BU 准出时间，解除后自动回退，不覆盖手动状态
 - **JIRA Bug Dashboard**: 独立可视化页面（`/jira-dashboard.html`），提供JIRA Bug统计与分析
+- **Bug Triage 建议 + 一键执行**: JIRA Bug Dashboard 里的「🤖 Triage 待确认」面板 —— 新 Bug（Opened）先查描述是否含环境信息/复现步骤（不完整退回 reporter）；完整则 LLM 按描述判 component/assignee 并建议转 Triaged；无 component 的未关闭单用「描述 + 评论 + log 附件」让 LLM 判读 component；另有静默超期/修复超期/待验证/建议关闭等规则。管理员看过后点「执行」按建议动作直接写 JIRA（assignee / component / comment / 流转），写操作落审计日志。详见「Bug Triage」章节
 - **软件 Bug SLA 提醒模式（暂不执行 SLA，只做提醒）**: 在 JIRA Bug Dashboard 上按「② 持续响应（心跳）/ ③ 预期修复」判定每条 Bug，输出「黄牌 / 红牌 / 修复超期 / 挂起」清单（每页 5 条、一键复制）。**不判违约、不升档、不改 JIRA**（`SLA_ENFORCE=false`）。另有**每日提醒邮件**：按 JIRA Assignee 分好一人一封 + 给 Triage Owner 的总览，正文是**各优先级「持续响应 / 预期修复」阈值表 + 两张清单**（「静默超期」与「预期修复超期」，各 9 列，含 Domain/Reporter/Assignee），每周一次手工导出 `.eml`（Outlook 双击即可打开，To 已按 JIRA 邮箱预填）或复制富文本正文后自行发送；标签协议 `sla-paused` / `sla-escalated` 见「软件 Bug SLA」章节
 
 ### 技术特性
@@ -189,6 +190,11 @@ BUtracker-jiradiag-platform/
 ### JIRA Bug Dashboard (需认证)
 - `POST /api/data/jira-dashboard` - 获取 Dashboard 聚合数据（stats + charts + bugs 数组，自动缓存快照）
 - `GET /api/data/jira-dashboard-history/:project` - 获取历史快照数据用于趋势分析
+
+### Bug Triage (需认证；apply 仅管理员)
+- `GET /api/data/triage?project=:projectIdOrKey` - 读最近一次生成的 triage 建议（缺失时实时算一次并落盘 `data/triage/<project>.json`）
+- `POST /api/data/triage/run` - 立即从 JIRA 实时重算建议（body: `{project}`，同一项目 60s 节流）
+- `POST /api/data/triage/apply` - 按建议动作写 JIRA（body: `{project, id}`；仅管理员；写后记审计 `data/triage/apply-audit.json`）
 
 ## 软件 Bug SLA（阶段1：只读建议）
 
@@ -377,7 +383,7 @@ var escalateOn = SLA_ENFORCE && red && !escalated;   // → shouldEscalate / atT
 **「第几次提醒」列** = `floor(静默天数 / 心跳天数)`，黄牌与红牌清单都有：
 
 - `1` = 第一次提醒；`2` = 已错过 2 个心跳周期；红牌里 `≥3` 染红加粗；
-- 用途是**抗提醒疲劳**：判断是否该加频率，不看"今天几条"，看"这条被提醒了几次还没动"。实测 2026-11-20：8 条黄/红里只有 BR288Y-1797（High，静默 14 天）到第 4 次，其余都是第 1~2 次 —— 说明日频远没到疲劳期。
+- 用途是**抗提醒疲劳**：判断是否该加频率，不看"今天几条"，看"这条被提醒了几次还没动"。实测 2026-11-20：8 条黄/红里只有 1 条（High，静默 14 天）到第 4 次，其余都是第 1~2 次 —— 说明日频远没到疲劳期。
 
 #### 每周提醒邮件（手工导出，不自动发信）
 
@@ -397,7 +403,7 @@ Hi {Assignee}，
 ```
 两张清单各自**只在有条目时出现**（只有静默超期的收件人不会看到空的修复超期表，反之亦然）；主题按实际条数拼：`静默超期 2 · 修复超期 1` / 只有一类时只写那一类。
 
-- **取数**：`GET /api/data/sla-reminder?project=BR288Y` —— 实时回源 JIRA，**≈0.3s**（不再抓 changelog）
+- **取数**：`GET /api/data/sla-reminder?project=<PROJECT>` —— 实时回源 JIRA，**≈0.3s**（不再抓 changelog）
 - **静默超期**：`silentOver` = 未关闭、未挂起、`静默天数 > 该优先级持续响应天数`（原黄+红合并成一张，严格大于），按「超出天数」降序
 - **预期修复超期**：`fixOver` = 未关闭、`已开天数 > 该优先级预期修复天数`，按「超期天数」降序（与静默正交：一条单可能两张都在，也可能只在一张里）
 - **收件人规则**：按 **JIRA Assignee** 分桶，一人一封 = 他自己的静默超期 + 预期修复超期；`TBD`（无主）不单独发信，只进总览
@@ -415,7 +421,54 @@ Hi {Assignee}，
 - 挂起的单（`sla-paused`）= 暂时不追踪 SLA：**两张清单都不进**、也不发邮件；只在页面「挂起清单」里 review（避免用挂起洗超期的办法是 review 挂起清单本身）
 - 邮件正文按生成时刻快照；同一份正文里的阈值表与清单永远同源（都由 `SLA_CAD/SLA_FIX` 常量渲染）
 
+## Bug Triage（建议引擎 + 一键执行）
+
+JIRA Bug Dashboard（`/jira-dashboard.html`）里的 **🤖 Triage 待确认** 面板：每天把未关闭 Bug 过一遍规则 + LLM，产出可审阅的「建议动作」，管理员看过后点 **▶ 执行**，系统按建议动作直接写 JIRA（assignee / component / comment / 流转），写操作全部落审计日志。
+
+### 三类规则（`config/triage-rules.json`，version 3）
+
+| 规则 | 触发 | 建议动作 |
+|------|------|----------|
+| `intakeIncomplete` | 状态 ∈ `intakeStatuses`（Opened/Open）且描述不完整：缺「环境信息」或「复现步骤」关键词，或描述短于 `minDescriptionLength` | assignee 退回 **reporter** + comment 告诉 reporter 要补哪些信息（环境：板卡/芯片 ASID、FW/驱动版本、OS、测试配置；复现步骤：操作序列、期望 vs 实际、日志/截图） |
+| `intakeComplete` | 状态 ∈ Opened/Open 且描述完整 | **LLM** 按标题+描述判 component 与 assignee（候选 component = 项目全部 component ∪ domains；候选 assignee = domains[].owner + 该 component 历史 top3 assignee）→ 建议「补 component/assignee → 流转 Triaged」 |
+| `missingComponent` | 未关闭 + component 为空（非 Opened：Opened 已走上面两条） | 拉该单详情（description + 最近评论 + 文本类 log 附件片段）喂 **LLM** 判 component：评论里出现「KMD fix / 某模块 MR」这类线索时能正确归域（如评论给 `br_kmd` MR → component=KMD、assignee=KMD 域负责人）；置信度 low 时退回「信息待补」并保留低置信猜测 |
+| `silenceNudge` / `fixOverdue` | 静默天数超过心跳阈值 / 已开天数超过修复 SLA（`sla-paused` 的跳过） | comment 催进展 / 要 ETA（文本带 `[auto-triage]` 幂等标记，@assignee） |
+| `resolvedVerify` | 已修复（Implemented/Resolved）超 `resolvedVerifyWorkdays` 个工作日 | comment @reporter 请验证关闭 |
+| `labelClose` | 打了 `duplicate` / `wontfix` 等关闭类 label 但状态仍未关 | 建议流转 Closed/Rejected（由 JIRA 可用流转决定） |
+| `unassigned` / `missingComponent` / `missingPriority` | assignee 为空 / component 为空 / 优先级为空 且无法推断 | 按 component→domain→owner 补 assignee，或标「信息待补」 |
+
+- 每个未关闭单只出**最优先的一条**建议：intake* 规则排最前，其余按置信度 → 优先级 → 规则名 → Key 排序。
+- LLM 走 OpenAI 兼容 `/chat/completions`（env `BAILIAN_BASE_URL` / `BAILIAN_API_KEY` / `GPU_TRACKER_LLM_MODEL`，`response_format=json_object`、`enable_thinking=false`），结果按「Key + 标题 + 描述 + updated（±评论/log 内容）」md5 缓存在 `data/triage/llm-cache.json`，内容没变不重复调用。
+
+### 执行（写 JIRA）
+
+- 面板最后一列「执行」：点击先 `confirm` 展示 Key + 动作 + comment 全文 → `POST /api/data/triage/apply`（**仅 admin**，后端 `requireAdmin` 守门）按建议动作执行：
+  - `setAssignee` → `PUT /issue/{key}` 改 assignee（intakeIncomplete = 退回 reporter）
+  - `intakeTriage` → 先 `PUT` component + assignee，再按 JIRA 可用流转转到 `Triaged`
+  - `setComponent` → `PUT` component（+ 建议里的 assignee）
+  - `comment` / `needInfo` → `POST /issue/{key}/comment` 加评论
+  - `setStatus` → 按候选状态找可用流转并执行
+- 执行成功后该条从已存建议里移除并回写统计（`data/triage/<project>.json`），同时追加审计 `data/triage/apply-audit.json`（时间 / 操作人 / Key / rule / action / steps）。
+- 幂等处理：`intakeIncomplete` 在 assignee 已是 reporter 时不再出建议；comment 类动作刷新 `updated` 后静默/修复阈值自然复位。
+
+### 每天自动跑
+
+- `scripts/triage-suggest.js`：`node scripts/triage-suggest.js all`（或传 `<project-id>` / `<JIRA-KEY>`）生成建议 JSON 到 `data/triage/<projectId>.json`；`all` 取环境变量 `TRIAGE_PROJECTS`（逗号分隔），未设则回落 `data/projects.json` 里配置了 JIRA 项目的条目。
+- crontab 工作日 09:00 跑一次；页面「🔄 重新计算」可立即重算（POST `/api/data/triage/run`，同一项目 60s 节流）。
+- 前端「建议动作」列悬停看完整依据（动作 / 标题 / 依据 / component / assignee / 待补 / 流转 / comment），Key 链接直达 JIRA。
+
 ## 版本历史
+
+### v6.5.0 (2026-12-23)
+**Bug Triage 建议引擎 + 一键执行写 JIRA（新 Bug 接入检查 / LLM 判 component / 无 component 按评论+log 判读）**
+
+- 新增 **🤖 Triage 待确认** 面板（`/jira-dashboard.html`）：规则引擎 + LLM 生成建议，列表按「intake 新 Bug 接入 → 置信度 → 优先级」排序；「建议动作」列悬停展示完整依据，「执行」列按建议动作写 JIRA（仅管理员，写后记审计）
+- 新增 **新 Bug 接入检查**：Opened/Open 单检查描述是否含「环境信息 + 复现步骤」（关键词 + 最短长度，config 可调）；不完整 → 建议 assignee 退回 reporter 并在 comment 里写明要补什么；完整 → LLM 按描述判 component/assignee，建议「补 component/assignee → 流转 Triaged」
+- 新增 **无 component 的 Bug 按评论 / log 附件判 component**：拉 description + 最近评论 + 文本类附件（log/txt/json 等，≤120KB、最多 3 个）抽 HEAD / ERROR 行 / TAIL 片段喂 LLM，评论里出现「某模块 fix / MR」即可归到对应 component 与域负责人；low 置信度退回「信息待补」
+- 新增后端：`lib/triage.js`（规则引擎 + LLM 分类 + 执行 & 审计）、`routes/triage.js`（`GET /api/data/triage`、`POST /api/data/triage/run`、`POST /api/data/triage/apply`）、`scripts/triage-suggest.js`（每日 cron 生成）、`config/triage-rules.json`（规则/阈值/关键词开关）
+- 前端：面板新增「新 Bug 待 triage（Open）」chip、`jiraUrl` 直达链接、执行 confirm + toast 步骤回显
+- 运行时配置统一走 env 注入（`SLA_MAIL_TAG` / `SLA_MAIL_SIGN` / `SLA_OVERVIEW_OWNER` / `PHASE1_PROJECTS` / `TRIAGE_PROJECTS`）+ `/api/config` 下发，公开仓库不写死内部项目名与地址
+- 版本 6.4.0 → **6.5.0**
 
 ### v6.4.0 (2026-11-23)
 **SLA 提醒体系定稿：每周提醒邮件（阈值表 + 静默超期 / 预期修复超期两张清单）+ `sla-paused` 全免追踪 + ① 首次响应下线**
@@ -443,7 +496,7 @@ Hi {Assignee}，
 - 前端：提醒弹窗（收件人列表带角标 + 正文预览 + 标题行不露裸 URL + 复制富文本 + 逐封下载 `.eml`）、阈值表、两张清单渲染
 - 版本 6.3.2 → **6.4.0**（合并当天 6 个中间版本）
 
-**验证**：ad-hoc 断言 58 条（22 + 15 + 13 + 8）全 PASS；线上 BR288Y 实测静默超期 4 条 / 预期修复超期 9 条 / 收件人 10、两表条数与 `counts` 逐条对齐
+**验证**：ad-hoc 断言 58 条（22 + 15 + 13 + 8）全 PASS；线上实测静默超期 4 条 / 预期修复超期 9 条 / 收件人 10、两表条数与 `counts` 逐条对齐
 
 ### v6.3.2 (2026-11-18)
 **Bug 明细表最后一列「智能诊断」溢出可视区修复（13 列改定宽 + 单行省略）**

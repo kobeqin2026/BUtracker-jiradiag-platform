@@ -190,39 +190,6 @@ async function saveData() {
         messageEl.textContent = '';
     }, 3000);
 }
-
-function addNewBug() {
-    var bugId = document.getElementById('new-bug-id').value.trim();
-    var domain = document.getElementById('new-bug-domain').value.trim();
-    var description = document.getElementById('new-bug-description').value.trim();
-    
-    if (!bugId || !domain || !description) {
-        alert('请填写Bug ID、Domain和描述');
-        return;
-    }
-    
-    var newBug = {
-        id: 'bug-' + Date.now(),
-        bugId: bugId,
-        domain: domain,
-        description: description,
-        severity: document.getElementById('new-bug-severity').value,
-        status: document.getElementById('new-bug-status').value,
-        reportDate: new Date().toISOString().split('T')[0],
-        owner: document.getElementById('new-bug-owner').value || 'TBD'
-    };
-    
-    App.data.bugs.push(newBug);
-    renderBugs(App.data.bugs);
-    
-    document.getElementById('new-bug-id').value = '';
-    document.getElementById('new-bug-domain').value = '';
-    document.getElementById('new-bug-description').value = '';
-    document.getElementById('new-bug-owner').value = '';
-    
-    persistData();
-}
-
 function deleteBug(bugId) {
     if (confirm('确定要删除这个Bug吗？')) {
         App.data.bugs = App.data.bugs.filter(function(bug) { return bug.id !== bugId; });
@@ -266,11 +233,10 @@ document.addEventListener('DOMContentLoaded', async function() {
     document.getElementById('new-domain-name').addEventListener('keypress', function(e) {
         if (e.key === 'Enter') addNewDomain();
     });
-    
-    document.getElementById('new-bug-id').addEventListener('keypress', function(e) {
-        if (e.key === 'Enter') addNewBug();
-    });
-    
+
+    // 2026-12-04: 「添加新Bug」区只保留「从JIRA导入」，手工新增的输入行已删除 ——
+    // 这里不能再绑 #new-bug-id 的 keypress，否则 getElementById 返回 null、addEventListener 抛错，整个初始化挂掉。
+
     var today = new Date().toISOString().split('T')[0];
     document.getElementById('daily-date-input').value = today;
     

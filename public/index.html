@@ -17,7 +17,7 @@
     <link rel="stylesheet" href="/css/bu-exit-criteria.css?v=5.3.0">
     <link rel="stylesheet" href="/css/responsive.css?v=2">
     <link rel="stylesheet" href="/css/theme-kpi.css?v=7">
-    <link rel="stylesheet" href="/css/meeting-mode.css?v=5">
+    <link rel="stylesheet" href="/css/meeting-mode.css?v=8">
     <style id="theme-inline">
         /* ═══ 与 kpi-portal 统一深色主题 (内联, 优先级最高, 防缓存/加载顺序问题) ═══ */
         html, body {
@@ -509,34 +509,23 @@
         <div class="add-bug-section admin-only">
             <h3>添加新Bug</h3>
             <div class="add-bug-form">
-                <input type="text" id="new-bug-id" placeholder="Bug ID (如: PROJ-77)" class="bug-id-input">
-                <input type="text" id="new-bug-domain" placeholder="Domain" class="bug-domain-input">
-                <input type="text" id="new-bug-description" placeholder="描述" class="bug-description-input">
-                <select id="new-bug-severity" class="bug-severity-select">
-                    <option value="highest">Highest</option>
-                    <option value="high">High</option>
-                    <option value="medium">Medium</option>
-                    <option value="low">Low</option>
-                    <option value="lowest">Lowest</option>
-                </select>
-                <select id="new-bug-status" class="bug-status-select">
-                    <option value="open">Open</option>
-                    <option value="triage">Triage</option>
-                    <option value="implement">Implement</option>
-                    <option value="closed">Closed</option>
-                    <option value="rejected">Rejected</option>
-                </select>
-                <input type="text" id="new-bug-owner" placeholder="负责人" class="bug-input">
-                <button class="add-btn admin-only" onclick="addNewBug()">添加Bug</button>
-                <button class="add-btn admin-only" onclick="showJiraProjectModal()" style="background-color: #27ae60; margin-left: 10px;">从JIRA导入</button>
-                <button class="add-btn admin-only" onclick="syncJiraBugsToProject()" style="background-color: #2a85ff; margin-left: 10px;" title="从当前项目配置的JIRA项目(如 DEMO-A)拉取最新Bug并同步到本地(默认显示所有严重性)">从JIRA同步Bug</button>
-                <button class="add-btn admin-only" onclick="syncJiraStatus()" style="background-color: #8e44ad; margin-left: 10px;" title="从JIRA同步所有Bug最新状态">同步JIRA状态</button>
-                <button class="add-btn admin-only" onclick="showBugImportModal()" style="background-color: #3498db; margin-left: 10px;">CSV批量导入</button>
-                <button class="add-btn admin-only" onclick="clearAllBugs()" style="background-color: #e74c3c; margin-left: 10px;" title="清空所有Bug数据">清空Bug</button>
+                <!-- 2026-12-04: Bug 统一从 JIRA 导入；手工新增 / CSV 批量导入 / 清空 三个入口已下线（函数一并删除） -->
+                <button class="add-btn admin-only" onclick="showJiraProjectModal()" style="background-color: #27ae60;" title="从 JIRA 选择项目导入 Bug（本页不再支持手工新增 / CSV 导入 / 清空）">从JIRA导入</button>
             </div>
         </div>
-        
-        <h2>BU Bug tracking</h2>
+
+        <h2>BU Bug tracking <span id="bug-auto-sync-info" style="font-size:12.5px;font-weight:400;color:#8b93a7;margin-left:10px;">自动更新：每 30 分钟｜尚未同步 · 只显示未关闭</span></h2>
+
+        <div class="filter-row" style="display:flex;align-items:center;gap:10px;margin:6px 0 10px;font-size:13px;color:#8b93a7;">
+            <span>自动更新间隔</span>
+            <select id="bug-auto-sync-interval" class="filter-input" style="width:auto;padding:4px 8px;" onchange="setJiraBugAutoRefreshInterval(this.value)" title="自动从 JIRA 同步未关闭 Bug 的间隔（只影响本浏览器）">
+                <option value="0">关闭（仅手动）</option>
+                <option value="15">每 15 分钟</option>
+                <option value="30" selected>每 30 分钟</option>
+                <option value="60">每 60 分钟</option>
+            </select>
+            <button class="add-btn" onclick="autoRefreshJiraBugs({reason:'manual'})" style="background-color:#2a85ff;padding:4px 10px;font-size:13px;" title="立即从 JIRA 拉取一次未关闭 Bug">立即更新</button>
+        </div>
         
         <!-- Bug Filter section -->
         <div class="filter-section">
@@ -1129,76 +1118,18 @@
     <!-- JS modules (order matters: globals -> utils -> data -> auth -> projects -> domains -> bugs -> daily-progress -> bu-exit-criteria -> import -> app) -->
     <script src="/js/globals.js?v=5.6.2"></script>
     <script src="/js/utils.js?v=15"></script>
-    <script src="/js/data.js?v=5.5.13"></script>
+    <script src="/js/data.js?v=5.5.18"></script>
     <script src="/js/auth.js?v=6.5.11"></script>
     <script src="/js/projects.js?v=5.6.3"></script>
-    <script src="/js/domains.js?v=16"></script>
-    <script src="/js/bugs.js?v=5.6.12"></script>
+    <script src="/js/domains.js?v=20"></script>
+    <script src="/js/bugs.js?v=5.6.16"></script>
     <script src="/js/daily-progress.js?v=10"></script>
-    <script src="/js/bu-exit-criteria.js?v=6.4.4"></script>
-    <script src="/js/daily-summary.js?v=5.6.30"></script>
-    <script src="/js/meeting-mode.js?v=28"></script>
-    <script src="/js/import.js"></script>
-    <script src="/js/app.js?v=2"></script>
-    <script src="/js/gate.js?v=9"></script>
-
-    <!-- Bug CSV Import Modal -->
-    <div id="bug-import-modal" class="modal">
-        <div class="modal-content" style="max-width: 600px;">
-            <div class="modal-header">
-                <div class="modal-title">CSV批量导入Bug</div>
-                <span class="close" onclick="closeBugImportModal()">&times;</span>
-            </div>
-            <div style="padding: 15px 0;">
-                <p style="margin-bottom: 10px; color: #666; font-size: 14px;">
-                    上传CSV文件批量导入Bug，支持以下列：
-                </p>
-                <div style="background: #f5f5f5; padding: 10px; border-radius: 4px; margin-bottom: 15px;">
-                    <p style="margin: 0 0 5px 0; font-family: monospace; font-size: 12px; color: #333;">
-                        <strong>CSV列：</strong>Bug ID, Domain, 描述, 严重性, 状态, 负责人
-                    </p>
-                    <p style="margin: 0 0 5px 0; font-family: monospace; font-size: 12px; color: #555;">
-                        PROJ-77, PCIe接口, PCIe链路训练失败, High, open, User A
-                    </p>
-                    <p style="margin: 0 0 5px 0; font-family: monospace; font-size: 12px; color: #555;">
-                        PROJ-78, HBM, HBM初始化报错ECC failure, Highest, open, User B
-                    </p>
-                    <p style="margin: 0; font-family: monospace; font-size: 12px; color: #555;">
-                        PROJ-79, FW, Bootrom启动超时, Medium, open, User C
-                    </p>
-                </div>
-                <div style="margin-bottom: 15px;">
-                    <button class="filter-btn" onclick="downloadBugTemplate()" style="background-color: #27ae60;">下载CSV模板</button>
-                </div>
-                <div style="margin-bottom: 15px;">
-                    <label style="font-size: 13px; color: #666; display: block; margin-bottom: 8px;">选择CSV文件：</label>
-                    <input type="file" id="bug-import-file" accept=".csv,.txt" onchange="previewBugFile()" style="display: block; width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px;" />
-                </div>
-                <div style="margin-bottom: 15px;">
-                    <label style="font-size: 13px; color: #666;">
-                        文件编码：
-                        <select id="bug-import-encoding" style="padding: 5px; margin-left: 5px;">
-                            <option value="UTF-8">UTF-8</option>
-                            <option value="GBK">GBK (Windows/Excel)</option>
-                            <option value="GB2312">GB2312</option>
-                        </select>
-                    </label>
-                </div>
-                <div style="margin-bottom: 10px;">
-                    <label style="font-size: 13px; color: #666;">
-                        <input type="checkbox" id="bug-import-clear" style="margin-right: 5px;">
-                        清除现有Bug数据
-                    </label>
-                </div>
-                <div id="bug-import-preview" style="max-height: 200px; overflow-y: auto; border: 1px solid #eee; border-radius: 4px; padding: 10px; display: none;">
-                </div>
-            </div>
-            <div class="modal-footer">
-                <button class="modal-btn modal-cancel-btn" onclick="closeBugImportModal()">取消</button>
-                <button class="modal-btn modal-save-btn" onclick="importBugsFromCSV()">导入</button>
-            </div>
-        </div>
-    </div>
+    <script src="/js/bu-exit-criteria.js?v=6.4.7"></script>
+    <script src="/js/daily-summary.js?v=5.6.31"></script>
+    <script src="/js/meeting-mode.js?v=33"></script>
+    <script src="/js/import.js?v=2"></script>
+    <script src="/js/app.js?v=3"></script>
+    <script src="/js/gate.js?v=9.0.9"></script>
 
     <!-- JIRA Project Selection Modal -->
     <div id="jira-project-modal" class="modal">

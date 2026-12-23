@@ -1,0 +1,32 @@
+{
+  "version": 3,
+  "enabled": true,
+  "dryRun": true,
+  "comment": "Step 1 只读建议：只生成 triage 建议 JSON，不写 JIRA。规则开关/阈值都在这里改，无需改代码。",
+  "intakeStatuses": ["Opened", "Open"],
+  "intake": {
+    "comment": "新 Bug（Open）接入检查：描述不完整 → 退回 reporter；描述完整 → LLM 判 component/assignee → 建议转 Triaged。无 component 的 Bug 也会带评论/日志让 LLM 判 component（如评论提到 KMD fix → KMD）",
+    "minDescriptionLength": 60,
+    "envKeywords": ["环境", "environment", "板卡", "board", "平台", "服务器", "OS", "BIOS", "BMC", "IP", "版本", "version", "FW", "firmware", "驱动", "driver", "kernel", "ASID", "芯片", "配置", "config", "温度", "电压", "HBM", "SDK", "commit", "软件"],
+    "stepsKeywords": ["复现", "重现", "步骤", "reproduce", "repro", "steps", "操作", "命令", "command", "用例", "脚本", "script", "场景", "执行"],
+    "llm": { "enabled": true, "temperature": 0.1, "maxTokens": 800, "timeoutMs": 60000, "commentsMax": 10, "commentChars": 400 }
+  },
+  "rules": {
+    "intakeIncomplete": true,
+    "intakeComplete": true,
+    "inferComponent": true,
+    "unassigned": true,
+    "missingComponent": true,
+    "missingPriority": true,
+    "silenceNudge": true,
+    "fixOverdue": true,
+    "resolvedVerify": true,
+    "labelClose": true
+  },
+  "closedStatuses": ["Closed", "Done", "Rejected", "Cancelled", "Declined", "Won't Fix"],
+  "fixedStatuses": ["Resolved", "Implemented", "Fixed"],
+  "resolvedVerifyWorkdays": 3,
+  "closeLabels": ["duplicate", "won't_fix", "wontfix", "invalid", "not_a_bug", "notabug", "won't fix", "wont fix"],
+  "nudgeMarker": "[auto-triage]",
+  "outputDir": "data/triage"
+}
